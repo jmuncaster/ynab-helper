@@ -223,6 +223,86 @@ def accounts(
         raise typer.Exit(1)
 
 
+@app.command("recon-status")
+def recon_status(
+    ctx: typer.Context,
+    budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID")] = None,
+    show_all: Annotated[bool, typer.Option("--all", "-a", help="Show all accounts (including tracking)")] = False,
+) -> None:
+    """Show last reconciliation date for each account."""
+    budget = get_budget_or_default(budget)
+    opts = _require_or_help(ctx, budget=budget)
+    try:
+        with get_client() as client:
+            budget_id = resolve_budget_id(client, opts["budget"])
+            account_list = client.get_accounts(budget_id)
+
+            # Filter
+            if not show_all:
+                account_list = [a for a in account_list if a.on_budget]
+            account_list = [a for a in account_list if not a.closed]
+
+            if not account_list:
+                console.print("[yellow]No accounts found.[/yellow]")
+                return
+
+            # For each account, get oldest unreconciled transaction
+            results: list[tuple[Account, str | None, str | None]] = []
+            for account in account_list:
+                # Get transactions (non-reconciled only)
+                txns = client.get_transactions(budget_id, account.id)
+                unreconciled = [t for t in txns if t.cleared != "reconciled"]
+
+                # Oldest unreconciled transaction date
+                oldest_unreconciled = None
+                if unreconciled:
+                    # Sort by date ascending
+                    unreconciled.sort(key=lambda t: t.date)
+                    oldest_unreconciled = unreconciled[0].date
+
+                # API last_reconciled_at
+                last_reconciled = None
+                if account.last_reconciled_at:
+                    # Parse ISO timestamp to just date
+                    last_reconciled = account.last_reconciled_at[:10]
+
+                results.append((account, last_reconciled, oldest_unreconciled))
+
+            # Sort by oldest unreconciled (most stale first)
+            results.sort(key=lambda r: r[2] or "9999-99-99")
+
+            table = Table(title=f"Reconciliation Status - {opts['budget']}")
+            table.add_column("Account", style="cyan")
+            table.add_column("Last Reconciled", justify="center")
+            table.add_column("Oldest Unreconciled", justify="center")
+            table.add_column("Cleared Balance", justify="right")
+
+            for account, last_recon, oldest_unrecon in results:
+                # Color code based on staleness
+                if oldest_unrecon:
+                    days_old = (datetime.now() - datetime.fromisoformat(oldest_unrecon)).days
+                    if days_old > 30:
+                        oldest_display = f"[red]{oldest_unrecon}[/red]"
+                    elif days_old > 14:
+                        oldest_display = f"[yellow]{oldest_unrecon}[/yellow]"
+                    else:
+                        oldest_display = f"[green]{oldest_unrecon}[/green]"
+                else:
+                    oldest_display = "[green]✓ All reconciled[/green]"
+
+                table.add_row(
+                    account.name,
+                    last_recon or "[dim]-[/dim]",
+                    oldest_display,
+                    format_currency(account.cleared_balance_dollars),
+                )
+
+            console.print(table)
+    except YNABError as e:
+        err_console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+
 @app.command()
 def transactions(
     ctx: typer.Context,

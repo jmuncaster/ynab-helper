@@ -38,6 +38,7 @@ class Account:
     balance: int  # In milliunits (divide by 1000 for dollars)
     cleared_balance: int
     uncleared_balance: int
+    last_reconciled_at: str | None  # ISO 8601 timestamp
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Account":
@@ -50,6 +51,7 @@ class Account:
             balance=data["balance"],
             cleared_balance=data["cleared_balance"],
             uncleared_balance=data["uncleared_balance"],
+            last_reconciled_at=data.get("last_reconciled_at"),
         )
 
     @property
