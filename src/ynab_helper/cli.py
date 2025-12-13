@@ -1,5 +1,8 @@
 """YNAB Helper CLI."""
 
+import re
+from datetime import datetime
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -20,6 +23,8 @@ err_console = Console(stderr=True)
 app = typer.Typer(help="CLI tool to help reconcile YNAB accounts", no_args_is_help=True)
 config_app = typer.Typer(help="Manage configuration and preferences")
 app.add_typer(config_app, name="config")
+statements_app = typer.Typer(help="Work with PDF statements")
+app.add_typer(statements_app, name="statements")
 
 
 def get_client() -> YNABClient:
@@ -398,6 +403,100 @@ def config_set_default_budget(
     except YNABError as e:
         err_console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
+
+
+# Statements subcommands
+def extract_4digit_codes(text: str) -> list[str]:
+    """Extract all 4-digit codes from a string."""
+    return re.findall(r"\b\d{4}\b", text)
+
+
+def match_pdf_to_account(pdf_path: Path, accounts: list[Account]) -> Account | None:
+    """Match a PDF file to an account based on 4-digit code in folder name matching account name."""
+    # Extract 4-digit codes from the path (folder names)
+    path_codes: set[str] = set()
+    for parent in pdf_path.parents:
+        if parent.name:
+            path_codes.update(extract_4digit_codes(parent.name))
+
+    if not path_codes:
+        return None
+
+    # Find account with matching 4-digit code
+    for account in accounts:
+        account_codes = set(extract_4digit_codes(account.name))
+        if path_codes & account_codes:  # Intersection - any matching code
+            return account
+
+    return None
+
+
+@statements_app.command("list")
+def statements_list(
+    directory: Annotated[Path, typer.Argument(help="Root directory to search for PDFs")],
+    budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID")] = None,
+) -> None:
+    """List all PDF files and match them to YNAB accounts."""
+    if not directory.exists():
+        err_console.print(f"[red]Error:[/red] Directory '{directory}' does not exist")
+        raise typer.Exit(1)
+
+    if not directory.is_dir():
+        err_console.print(f"[red]Error:[/red] '{directory}' is not a directory")
+        raise typer.Exit(1)
+
+    # Find all PDFs recursively
+    pdfs = sorted(directory.rglob("*.pdf"))
+
+    if not pdfs:
+        console.print("[yellow]No PDF files found.[/yellow]")
+        return
+
+    # Get accounts from YNAB
+    budget = get_budget_or_default(budget)
+    accounts: list[Account] = []
+    if budget:
+        try:
+            with get_client() as client:
+                budget_id = resolve_budget_id(client, budget)
+                accounts = client.get_accounts(budget_id)
+        except YNABError as e:
+            err_console.print(f"[yellow]Warning:[/yellow] Could not fetch accounts: {e}")
+
+    table = Table(title=f"PDF Statements in {directory}")
+    table.add_column("#", style="dim", justify="right")
+    table.add_column("File", style="cyan")
+    table.add_column("Account")
+    table.add_column("Modified", style="dim")
+
+    matched_count = 0
+    unmatched_count = 0
+    for i, pdf in enumerate(pdfs, 1):
+        # Get relative path from the search directory
+        rel_path = pdf.relative_to(directory)
+
+        # Format modification time
+        stat = pdf.stat()
+        mtime = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d")
+
+        # Try to match to an account via 4-digit code
+        account_display = "[dim]—[/dim]"
+        if accounts:
+            matched_account = match_pdf_to_account(pdf, accounts)
+            if matched_account:
+                account_display = f"[green]{matched_account.name}[/green]"
+                matched_count += 1
+            else:
+                account_display = "[dim]—[/dim]"
+                unmatched_count += 1
+
+        table.add_row(str(i), str(rel_path), account_display, mtime)
+
+    console.print(table)
+    if accounts:
+        console.print(f"[dim]Found {len(pdfs)} PDFs: {matched_count} matched, {unmatched_count} unmatched[/dim]")
+    else:
+        console.print(f"[dim]Found {len(pdfs)} PDFs (set default budget to enable account matching)[/dim]")
 
 
 if __name__ == "__main__":
