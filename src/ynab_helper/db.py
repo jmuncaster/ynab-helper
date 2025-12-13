@@ -1,7 +1,8 @@
-"""Database module for storing preferences."""
+"""Database module using SQLModel."""
 
-import sqlite3
 from pathlib import Path
+
+from sqlmodel import Field, Session, SQLModel, create_engine, select
 
 
 def get_db_path() -> Path:
@@ -11,56 +12,71 @@ def get_db_path() -> Path:
     return config_dir / "config.db"
 
 
-def get_connection() -> sqlite3.Connection:
-    """Get a database connection, creating tables if needed."""
+def get_engine():
+    """Get the SQLAlchemy engine."""
     db_path = get_db_path()
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    _init_tables(conn)
-    return conn
+    return create_engine(f"sqlite:///{db_path}")
 
 
-def _init_tables(conn: sqlite3.Connection) -> None:
-    """Initialize database tables."""
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS preferences (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        )
-    """)
-    conn.commit()
+# Models
+class Preference(SQLModel, table=True):
+    """Key-value preferences store."""
+
+    key: str = Field(primary_key=True)
+    value: str
 
 
+class Account(SQLModel, table=True):
+    """YNAB account with local settings."""
+
+    id: str = Field(primary_key=True)
+    budget_id: str
+    name: str
+    statement_inbox: str | None = None
+
+
+# Initialize database
+def init_db() -> None:
+    """Create all tables."""
+    SQLModel.metadata.create_all(get_engine())
+
+
+# Preference functions
 def get_preference(key: str, default: str | None = None) -> str | None:
     """Get a preference value."""
-    with get_connection() as conn:
-        row = conn.execute("SELECT value FROM preferences WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else default
+    with Session(get_engine()) as session:
+        pref = session.get(Preference, key)
+        return pref.value if pref else default
 
 
 def set_preference(key: str, value: str) -> None:
     """Set a preference value."""
-    with get_connection() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO preferences (key, value) VALUES (?, ?)",
-            (key, value),
-        )
-        conn.commit()
+    with Session(get_engine()) as session:
+        pref = session.get(Preference, key)
+        if pref:
+            pref.value = value
+        else:
+            pref = Preference(key=key, value=value)
+            session.add(pref)
+        session.commit()
 
 
 def delete_preference(key: str) -> bool:
     """Delete a preference. Returns True if it existed."""
-    with get_connection() as conn:
-        cursor = conn.execute("DELETE FROM preferences WHERE key = ?", (key,))
-        conn.commit()
-        return cursor.rowcount > 0
+    with Session(get_engine()) as session:
+        pref = session.get(Preference, key)
+        if pref:
+            session.delete(pref)
+            session.commit()
+            return True
+        return False
 
 
 def get_all_preferences() -> dict[str, str]:
     """Get all preferences as a dictionary."""
-    with get_connection() as conn:
-        rows = conn.execute("SELECT key, value FROM preferences").fetchall()
-        return {row["key"]: row["value"] for row in rows}
+    with Session(get_engine()) as session:
+        prefs = session.exec(select(Preference)).all()
+        return {p.key: p.value for p in prefs}
 
 
 # Convenience functions for common preferences
@@ -90,3 +106,48 @@ def get_working_dir() -> Path:
 def set_working_dir(path: str) -> None:
     """Set the working directory."""
     set_preference("working_dir", path)
+
+
+# Account functions
+def sync_accounts(accounts: list[tuple[str, str, str]]) -> int:
+    """Sync accounts from YNAB. Each tuple is (id, budget_id, name).
+
+    Returns the number of accounts synced.
+    """
+    with Session(get_engine()) as session:
+        for account_id, budget_id, name in accounts:
+            existing = session.get(Account, account_id)
+            if existing:
+                existing.budget_id = budget_id
+                existing.name = name
+            else:
+                session.add(Account(id=account_id, budget_id=budget_id, name=name))
+        session.commit()
+    return len(accounts)
+
+
+def get_local_accounts(budget_id: str | None = None) -> list[Account]:
+    """Get all locally stored accounts, optionally filtered by budget."""
+    with Session(get_engine()) as session:
+        if budget_id:
+            stmt = select(Account).where(Account.budget_id == budget_id)
+        else:
+            stmt = select(Account)
+        return list(session.exec(stmt).all())
+
+
+def get_account_by_id(account_id: str) -> Account | None:
+    """Get a single account by ID."""
+    with Session(get_engine()) as session:
+        return session.get(Account, account_id)
+
+
+def set_statement_inbox(account_id: str, inbox_path: str | None) -> bool:
+    """Set the statement inbox path for an account. Returns True if account exists."""
+    with Session(get_engine()) as session:
+        account = session.get(Account, account_id)
+        if account:
+            account.statement_inbox = inbox_path
+            session.commit()
+            return True
+        return False

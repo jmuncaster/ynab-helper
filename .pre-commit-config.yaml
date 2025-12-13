@@ -19,4 +19,4 @@ repos:
     rev: v1.13.0
     hooks:
       - id: mypy
-        additional_dependencies: [typer, httpx, environs, thefuzz, pypdf, pydantic]
+        additional_dependencies: [typer, httpx, environs, thefuzz, pypdf, pydantic, sqlmodel]

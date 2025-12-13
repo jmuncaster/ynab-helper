@@ -23,6 +23,8 @@ err_console = Console(stderr=True)
 app = typer.Typer(help="CLI tool to help reconcile YNAB accounts", no_args_is_help=True)
 config_app = typer.Typer(help="Manage configuration and preferences")
 app.add_typer(config_app, name="config")
+local_app = typer.Typer(help="Manage local account data")
+app.add_typer(local_app, name="local")
 statements_app = typer.Typer(help="Work with PDF statements")
 app.add_typer(statements_app, name="statements")
 
@@ -403,6 +405,97 @@ def config_set_default_budget(
     except YNABError as e:
         err_console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
+
+
+# Local account subcommands
+@local_app.command("sync")
+def local_sync(
+    budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID")] = None,
+) -> None:
+    """Sync accounts from YNAB to local database."""
+    budget_name = get_budget_or_default(budget)
+    if not budget_name:
+        err_console.print("[red]Error:[/red] No budget specified and no default set")
+        err_console.print("Use --budget or run: ynab config set-default-budget <budget>")
+        raise typer.Exit(1)
+
+    try:
+        with get_client() as client:
+            budget_id = resolve_budget_id(client, budget_name)
+            accounts = client.get_accounts(budget_id)
+
+            # Sync to local database
+            account_tuples = [(a.id, budget_id, a.name) for a in accounts]
+            count = db.sync_accounts(account_tuples)
+
+            console.print(f"[green]Synced {count} accounts from YNAB[/green]")
+    except YNABError as e:
+        err_console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+
+@local_app.command("list")
+def local_list() -> None:
+    """List locally stored accounts with their settings."""
+    accounts = db.get_local_accounts()
+    if not accounts:
+        console.print("[yellow]No accounts synced yet.[/yellow]")
+        console.print("Run: ynab local sync")
+        return
+
+    table = Table(title="Local Accounts")
+    table.add_column("Name", style="cyan")
+    table.add_column("Statement Inbox", style="dim")
+    table.add_column("ID", style="dim", max_width=36)
+
+    for account in accounts:
+        inbox = account.statement_inbox or "[dim]-[/dim]"
+        table.add_row(account.name, inbox, account.id)
+
+    console.print(table)
+
+
+@local_app.command("set-inbox")
+def local_set_inbox(
+    ctx: typer.Context,
+    account: Annotated[str | None, typer.Argument(help="Account name (fuzzy match)")] = None,
+    path: Annotated[str | None, typer.Option("--path", "-p", help="Path to statement inbox directory")] = None,
+) -> None:
+    """Set the statement inbox directory for an account."""
+    args = _require_or_help(ctx, account=account, path=path)
+    account = args["account"]
+    path = args["path"]
+
+    # Get local accounts for fuzzy matching
+    local_accounts = db.get_local_accounts()
+    if not local_accounts:
+        err_console.print("[red]Error:[/red] No accounts synced yet")
+        err_console.print("Run: ynab local sync")
+        raise typer.Exit(1)
+
+    # Create Account-like objects for fuzzy matching
+    class LocalAccount:
+        def __init__(self, id: str, name: str):
+            self.id = id
+            self.name = name
+
+    account_objs = [LocalAccount(a.id, a.name) for a in local_accounts]
+    matched = fuzzy_find_account(account_objs, account)  # type: ignore[arg-type]
+
+    if not matched:
+        err_console.print(f"[red]Error:[/red] No account matching '{account}'")
+        raise typer.Exit(1)
+
+    # Validate path exists
+    inbox_path = Path(path).expanduser().resolve()
+    if not inbox_path.is_dir():
+        err_console.print(f"[red]Error:[/red] Directory does not exist: {inbox_path}")
+        raise typer.Exit(1)
+
+    # Set the inbox
+    db.set_statement_inbox(matched.id, str(inbox_path))
+    console.print(f"[green]Set statement inbox for[/green] [cyan]{matched.name}[/cyan]")
+    console.print(f"  → {inbox_path}")
 
 
 # Statements subcommands
