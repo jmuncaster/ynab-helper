@@ -6,9 +6,10 @@ import typer
 from environs import Env
 from rich.console import Console
 from rich.table import Table
+from thefuzz import fuzz, process
 
 from ynab_helper import db
-from ynab_helper.client import YNABClient, YNABError
+from ynab_helper.client import Account, YNABClient, YNABError
 
 env = Env()
 env.read_env()
@@ -70,6 +71,28 @@ def resolve_account_id(client: YNABClient, budget_id: str, account: str) -> str:
         err_console.print(f"[red]Error:[/red] Account '{account}' not found")
         raise typer.Exit(1)
     return found.id
+
+
+def fuzzy_find_account(accounts: list[Account], query: str, threshold: int = 60) -> Account | None:
+    """Find an account by fuzzy matching on name. Returns best match above threshold."""
+    if not accounts:
+        return None
+
+    # Try exact match first (case-insensitive)
+    query_lower = query.lower()
+    for account in accounts:
+        if account.name.lower() == query_lower:
+            return account
+
+    # Fuzzy match
+    account_names = [a.name for a in accounts]
+    result = process.extractOne(query, account_names, scorer=fuzz.WRatio)
+    if result and result[1] >= threshold:
+        matched_name = result[0]
+        for account in accounts:
+            if account.name == matched_name:
+                return account
+    return None
 
 
 def format_currency(amount: float) -> str:
@@ -188,6 +211,109 @@ def accounts(
                 table.add_row(*row)
 
             console.print(table)
+    except YNABError as e:
+        err_console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+
+@app.command()
+def transactions(
+    ctx: typer.Context,
+    account: Annotated[str, typer.Argument(help="Account name (fuzzy matched)")],
+    budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID")] = None,
+    month: Annotated[str | None, typer.Option("--month", "-m", help="Filter by month (YYYY-MM)")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Limit number of transactions")] = 50,
+) -> None:
+    """List transactions for an account. Account name is fuzzy matched."""
+    budget = get_budget_or_default(budget)
+    if not budget:
+        typer.echo(ctx.get_help())
+        raise typer.Exit(0)
+
+    try:
+        with get_client() as client:
+            budget_id = resolve_budget_id(client, budget)
+            account_list = client.get_accounts(budget_id)
+
+            # Fuzzy find the account
+            matched_account = fuzzy_find_account(account_list, account)
+            if not matched_account:
+                err_console.print(f"[red]Error:[/red] No account matching '{account}' found")
+                # Show available accounts as suggestions
+                console.print("\n[dim]Available accounts:[/dim]")
+                for a in account_list:
+                    if not a.closed:
+                        console.print(f"  [cyan]{a.name}[/cyan]")
+                raise typer.Exit(1)
+
+            # Show which account was matched
+            if matched_account.name.lower() != account.lower():
+                console.print(f"[dim]Matched account:[/dim] [cyan]{matched_account.name}[/cyan]\n")
+
+            # Build since_date filter if month specified
+            since_date = None
+            until_date = None
+            if month:
+                try:
+                    year, mon = month.split("-")
+                    since_date = f"{year}-{mon}-01"
+                    # Calculate end of month
+                    mon_int = int(mon)
+                    year_int = int(year)
+                    if mon_int == 12:
+                        until_date = f"{year_int + 1}-01-01"
+                    else:
+                        until_date = f"{year_int}-{mon_int + 1:02d}-01"
+                except ValueError:
+                    err_console.print("[red]Error:[/red] Month must be in YYYY-MM format")
+                    raise typer.Exit(1)
+
+            # Get transactions
+            txns = client.get_transactions(budget_id, matched_account.id, since_date=since_date)
+
+            # Filter by end date if month specified
+            if until_date:
+                txns = [t for t in txns if t.date < until_date]
+
+            if not txns:
+                console.print("[yellow]No transactions found.[/yellow]")
+                return
+
+            # Sort by date descending and limit
+            txns = sorted(txns, key=lambda t: t.date, reverse=True)[:limit]
+
+            title = f"Transactions for {matched_account.name}"
+            if month:
+                title += f" ({month})"
+            table = Table(title=title)
+            table.add_column("Date", style="dim")
+            table.add_column("Payee", style="cyan")
+            table.add_column("Category", style="dim")
+            table.add_column("Memo", style="dim", max_width=30)
+            table.add_column("Amount", justify="right")
+            table.add_column("Status", justify="center")
+
+            for t in txns:
+                status = ""
+                if t.cleared == "reconciled":
+                    status = "[green]R[/green]"
+                elif t.cleared == "cleared":
+                    status = "[blue]C[/blue]"
+                else:
+                    status = "[yellow]U[/yellow]"
+
+                table.add_row(
+                    t.date,
+                    t.payee_name or "[dim]—[/dim]",
+                    t.category_name or "[dim]—[/dim]",
+                    (t.memo[:27] + "...") if t.memo and len(t.memo) > 30 else (t.memo or ""),
+                    format_currency(t.amount_dollars),
+                    status,
+                )
+
+            console.print(table)
+            console.print(f"[dim]Showing {len(txns)} of {len(txns)} transactions[/dim]")
+
     except YNABError as e:
         err_console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
