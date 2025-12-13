@@ -3,7 +3,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlmodel import SQLModel
 
-from ynab_helper.db import Account, Preference, get_db_path  # noqa: F401
+from ynab_helper.db import Account, Preference, Statement, get_db_path  # noqa: F401
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

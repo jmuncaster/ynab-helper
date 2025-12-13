@@ -903,5 +903,111 @@ def statements_parse(
         console.print(f"\n[green]Saved JSON to:[/green] [cyan]{json_path}[/cyan]")
 
 
+@statements_app.command("process-all")
+def statements_process_all(
+    force: Annotated[bool, typer.Option("--force", "-f", help="Re-process already parsed statements")] = False,
+) -> None:
+    """Process all PDF statements for accounts with configured inboxes."""
+    import json
+
+    from pypdf import PdfReader
+
+    from ynab_helper.statement_parser import parse_statement
+
+    # Get accounts with statement inboxes
+    accounts = db.get_local_accounts()
+    accounts_with_inbox = [a for a in accounts if a.statement_inbox]
+
+    if not accounts_with_inbox:
+        console.print("[yellow]No accounts have statement inboxes configured.[/yellow]")
+        console.print("Run: ynab local auto-match <path>")
+        return
+
+    console.print(f"Found [cyan]{len(accounts_with_inbox)}[/cyan] accounts with statement inboxes\n")
+
+    total_processed = 0
+    total_skipped = 0
+    total_errors = 0
+
+    for account in accounts_with_inbox:
+        inbox_path = Path(account.statement_inbox)  # type: ignore[arg-type]
+        if not inbox_path.exists():
+            console.print(f"[yellow]Warning:[/yellow] Inbox not found for {account.name}: {inbox_path}")
+            continue
+
+        # Find all PDFs in inbox
+        pdfs = sorted(inbox_path.rglob("*.pdf"))
+        if not pdfs:
+            continue
+
+        console.print(f"[bold]{account.name}[/bold] - {len(pdfs)} PDFs")
+
+        for pdf_path in pdfs:
+            pdf_path_str = str(pdf_path.resolve())
+
+            # Check if already processed
+            existing = db.get_statement_by_path(pdf_path_str)
+            if existing and not force:
+                console.print(f"  [dim]Skipping (already parsed):[/dim] {pdf_path.name}")
+                total_skipped += 1
+                continue
+
+            console.print(f"  [cyan]Processing:[/cyan] {pdf_path.name}")
+
+            try:
+                # Read PDF
+                reader = PdfReader(pdf_path)
+                text_parts = []
+                for page in reader.pages:
+                    page_text = page.extract_text()
+                    if page_text:
+                        text_parts.append(page_text)
+
+                if not text_parts:
+                    console.print("    [yellow]Warning: No text extracted[/yellow]")
+                    total_errors += 1
+                    continue
+
+                full_text = "\n\n".join(text_parts)
+
+                # Parse with Claude
+                data = parse_statement(full_text)
+
+                # Convert transactions to JSON
+                transactions_json = json.dumps([t.model_dump() for t in data.transactions])
+
+                # Save to database
+                db.save_statement(
+                    account_id=account.id,
+                    pdf_path=pdf_path_str,
+                    start_date=data.start_date,
+                    end_date=data.end_date,
+                    starting_balance=data.starting_balance,
+                    ending_balance=data.ending_balance,
+                    transactions_json=transactions_json,
+                    parsed_at=datetime.now().isoformat(),
+                )
+
+                txn_count = len(data.transactions)
+                period = ""
+                if data.start_date or data.end_date:
+                    period = f" ({data.start_date or '?'} to {data.end_date or '?'})"
+                console.print(f"    [green]✓[/green] {txn_count} transactions{period}")
+                total_processed += 1
+
+            except Exception as e:
+                console.print(f"    [red]Error:[/red] {e}")
+                total_errors += 1
+
+        console.print()
+
+    console.print(f"[green]Processed: {total_processed}[/green]  ", end="")
+    console.print(f"[dim]Skipped: {total_skipped}[/dim]  ", end="")
+    if total_errors:
+        console.print(f"[red]Errors: {total_errors}[/red]")
+    else:
+        console.print()
+
+
 if __name__ == "__main__":
     app()

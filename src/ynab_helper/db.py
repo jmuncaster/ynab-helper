@@ -35,6 +35,20 @@ class Account(SQLModel, table=True):
     statement_inbox: str | None = None
 
 
+class Statement(SQLModel, table=True):
+    """Parsed bank statement."""
+
+    id: int | None = Field(default=None, primary_key=True)
+    account_id: str = Field(index=True)
+    pdf_path: str = Field(unique=True)  # Absolute path to PDF
+    start_date: str | None = None
+    end_date: str | None = None
+    starting_balance: float | None = None
+    ending_balance: float | None = None
+    transactions_json: str  # JSON array of transactions
+    parsed_at: str  # ISO timestamp
+
+
 # Initialize database
 def init_db() -> None:
     """Create all tables."""
@@ -151,3 +165,64 @@ def set_statement_inbox(account_id: str, inbox_path: str | None) -> bool:
             session.commit()
             return True
         return False
+
+
+# Statement functions
+def save_statement(
+    account_id: str,
+    pdf_path: str,
+    start_date: str | None,
+    end_date: str | None,
+    starting_balance: float | None,
+    ending_balance: float | None,
+    transactions_json: str,
+    parsed_at: str,
+) -> Statement:
+    """Save or update a parsed statement."""
+    with Session(get_engine()) as session:
+        # Check if statement already exists for this PDF
+        existing = session.exec(select(Statement).where(Statement.pdf_path == pdf_path)).first()
+        if existing:
+            existing.account_id = account_id
+            existing.start_date = start_date
+            existing.end_date = end_date
+            existing.starting_balance = starting_balance
+            existing.ending_balance = ending_balance
+            existing.transactions_json = transactions_json
+            existing.parsed_at = parsed_at
+            session.commit()
+            session.refresh(existing)
+            return existing
+        else:
+            stmt = Statement(
+                account_id=account_id,
+                pdf_path=pdf_path,
+                start_date=start_date,
+                end_date=end_date,
+                starting_balance=starting_balance,
+                ending_balance=ending_balance,
+                transactions_json=transactions_json,
+                parsed_at=parsed_at,
+            )
+            session.add(stmt)
+            session.commit()
+            session.refresh(stmt)
+            return stmt
+
+
+def get_statements_for_account(account_id: str) -> list[Statement]:
+    """Get all statements for an account."""
+    with Session(get_engine()) as session:
+        return list(session.exec(select(Statement).where(Statement.account_id == account_id)).all())
+
+
+def get_statement_by_path(pdf_path: str) -> Statement | None:
+    """Get a statement by its PDF path."""
+    with Session(get_engine()) as session:
+        return session.exec(select(Statement).where(Statement.pdf_path == pdf_path)).first()
+
+
+def get_all_statements() -> list[Statement]:
+    """Get all statements."""
+    with Session(get_engine()) as session:
+        return list(session.exec(select(Statement)).all())
