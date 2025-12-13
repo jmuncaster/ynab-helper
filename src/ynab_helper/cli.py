@@ -141,27 +141,35 @@ def budgets() -> None:
 def accounts(
     ctx: typer.Context,
     budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID")] = None,
+    show_all: Annotated[bool, typer.Option("--all", "-a", help="Show all accounts (including tracking)")] = False,
     show_closed: Annotated[bool, typer.Option("--closed", help="Show closed accounts")] = False,
 ) -> None:
-    """List accounts in a budget."""
+    """List accounts in a budget. Shows only budget accounts by default."""
     budget = get_budget_or_default(budget)
     opts = _require_or_help(ctx, budget=budget)
     try:
         with get_client() as client:
             budget_id = resolve_budget_id(client, opts["budget"])
             account_list = client.get_accounts(budget_id)
+
+            # Filter by on_budget unless --all is specified
+            if not show_all:
+                account_list = [a for a in account_list if a.on_budget]
             if not show_closed:
                 account_list = [a for a in account_list if not a.closed]
             if not account_list:
                 console.print("[yellow]No accounts found.[/yellow]")
                 return
 
-            table = Table(title=f"Accounts in {opts['budget']}")
+            title_suffix = "" if show_all else " (Budget)"
+            table = Table(title=f"Accounts in {opts['budget']}{title_suffix}")
             table.add_column("Name", style="cyan")
             table.add_column("Type", style="dim")
             table.add_column("Balance", justify="right")
             table.add_column("Cleared", justify="right")
             table.add_column("Uncleared", justify="right")
+            if show_all:
+                table.add_column("On Budget", justify="center")
             if show_closed:
                 table.add_column("Status", justify="center")
 
@@ -173,6 +181,8 @@ def accounts(
                     format_currency(a.cleared_balance_dollars),
                     format_currency(a.uncleared_balance_dollars),
                 ]
+                if show_all:
+                    row.append("[green]yes[/green]" if a.on_budget else "[dim]no[/dim]")
                 if show_closed:
                     row.append("[dim]closed[/dim]" if a.closed else "[green]open[/green]")
                 table.add_row(*row)
