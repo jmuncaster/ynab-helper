@@ -545,5 +545,103 @@ def statements_read(
     console.print(f"[dim]{len(reader.pages)} pages, {len(full_text)} characters[/dim]")
 
 
+@statements_app.command("parse")
+def statements_parse(
+    pdf_path: Annotated[Path, typer.Argument(help="Path to PDF statement")],
+    save_json: Annotated[bool, typer.Option("--json", "-j", help="Save parsed data as JSON")] = False,
+) -> None:
+    """Parse a PDF statement using Claude CLI to extract balances and transactions."""
+    from pypdf import PdfReader
+
+    from ynab_helper.statement_parser import parse_statement
+
+    if not pdf_path.exists():
+        err_console.print(f"[red]Error:[/red] File '{pdf_path}' does not exist")
+        raise typer.Exit(1)
+
+    if not pdf_path.suffix.lower() == ".pdf":
+        err_console.print(f"[red]Error:[/red] File '{pdf_path}' is not a PDF")
+        raise typer.Exit(1)
+
+    # Read PDF and extract text
+    console.print("[dim]Reading PDF...[/dim]")
+    try:
+        reader = PdfReader(pdf_path)
+        text_parts = []
+        for page in reader.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text_parts.append(page_text)
+
+        if not text_parts:
+            err_console.print("[red]Error:[/red] No text could be extracted from the PDF")
+            raise typer.Exit(1)
+
+        full_text = "\n\n".join(text_parts)
+
+    except Exception as e:
+        err_console.print(f"[red]Error:[/red] Failed to read PDF: {e}")
+        raise typer.Exit(1)
+
+    # Parse with Claude CLI (uses `claude login` credentials)
+    console.print("[dim]Parsing statement with Claude...[/dim]")
+    try:
+        data = parse_statement(full_text)
+    except FileNotFoundError:
+        err_console.print(
+            "[red]Error:[/red] Claude CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
+        )
+        raise typer.Exit(1)
+    except Exception as e:
+        err_console.print(f"[red]Error:[/red] Failed to parse statement: {e}")
+        raise typer.Exit(1)
+
+    # Display results
+    console.print()
+    console.print("[bold]Statement Summary[/bold]")
+    console.print("─" * 40)
+
+    if data.account_name:
+        console.print(f"Account: [cyan]{data.account_name}[/cyan]", end="")
+        if data.account_number_last4:
+            console.print(f" [dim](...{data.account_number_last4})[/dim]")
+        else:
+            console.print()
+
+    if data.statement_date:
+        console.print(f"Statement Date: [cyan]{data.statement_date}[/cyan]")
+
+    console.print()
+    if data.starting_balance is not None:
+        console.print(f"Starting Balance: {format_currency(data.starting_balance)}")
+    if data.ending_balance is not None:
+        console.print(f"Ending Balance:   {format_currency(data.ending_balance)}")
+
+    # Transactions table
+    if data.transactions:
+        console.print()
+        table = Table(title=f"Transactions ({len(data.transactions)})")
+        table.add_column("Date", style="dim")
+        table.add_column("Description", style="cyan", max_width=50)
+        table.add_column("Amount", justify="right")
+
+        total = 0.0
+        for txn in data.transactions:
+            table.add_row(txn.date, txn.description, format_currency(txn.amount))
+            total += txn.amount
+
+        console.print(table)
+        console.print(f"[dim]Net change: {format_currency(total)}[/dim]")
+    else:
+        console.print("\n[yellow]No transactions found.[/yellow]")
+
+    # Save JSON if requested
+    if save_json:
+        work_dir = db.get_working_dir()
+        json_path = work_dir / (pdf_path.stem + ".json")
+        json_path.write_text(data.model_dump_json(indent=2))
+        console.print(f"\n[green]Saved JSON to:[/green] [cyan]{json_path}[/cyan]")
+
+
 if __name__ == "__main__":
     app()
