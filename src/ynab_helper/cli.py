@@ -498,10 +498,96 @@ def local_set_inbox(
     console.print(f"  → {inbox_path}")
 
 
-# Statements subcommands
 def extract_4digit_codes(text: str) -> list[str]:
     """Extract all 4-digit codes from a string."""
     return re.findall(r"\b\d{4}\b", text)
+
+
+def match_dir_to_account(dir_name: str, accounts: list[db.Account]) -> tuple[db.Account | None, str]:
+    """Match a directory name to an account. Returns (account, match_reason)."""
+    # Try 4-digit code match first
+    dir_codes = set(extract_4digit_codes(dir_name))
+    if dir_codes:
+        for account in accounts:
+            account_codes = set(extract_4digit_codes(account.name))
+            common = dir_codes & account_codes
+            if common:
+                return account, f"4-digit code: {', '.join(common)}"
+
+    # Try fuzzy name match
+    account_names = [a.name for a in accounts]
+    result = process.extractOne(dir_name, account_names, scorer=fuzz.WRatio)
+    if result and result[1] >= 60:
+        matched_name = result[0]
+        for account in accounts:
+            if account.name == matched_name:
+                return account, f"fuzzy match: {result[1]}%"
+
+    return None, ""
+
+
+@local_app.command("auto-match")
+def local_auto_match(
+    ctx: typer.Context,
+    path: Annotated[str | None, typer.Argument(help="Root directory to search for PDF folders")] = None,
+) -> None:
+    """Auto-match directories containing PDFs to accounts and set statement inboxes."""
+    args = _require_or_help(ctx, path=path)
+    path = args["path"]
+
+    root_path = Path(path).expanduser().resolve()
+    if not root_path.is_dir():
+        err_console.print(f"[red]Error:[/red] Not a directory: {root_path}")
+        raise typer.Exit(1)
+
+    # Get local accounts
+    local_accounts = db.get_local_accounts()
+    if not local_accounts:
+        err_console.print("[red]Error:[/red] No accounts synced yet")
+        err_console.print("Run: ynab local sync")
+        raise typer.Exit(1)
+
+    # Find all directories containing PDFs
+    console.print(f"Searching for PDFs in {root_path}...")
+    pdf_dirs: set[Path] = set()
+    for pdf in root_path.rglob("*.pdf"):
+        pdf_dirs.add(pdf.parent)
+
+    if not pdf_dirs:
+        console.print("[yellow]No directories containing PDFs found[/yellow]")
+        return
+
+    sorted_dirs = sorted(pdf_dirs)
+    console.print(f"Found [cyan]{len(sorted_dirs)}[/cyan] directories containing PDFs\n")
+
+    matched_count = 0
+    skipped_count = 0
+
+    for pdf_dir in sorted_dirs:
+        # Use relative path from root for display
+        rel_path = pdf_dir.relative_to(root_path)
+        account, reason = match_dir_to_account(str(rel_path), local_accounts)
+
+        if account:
+            console.print(f"[cyan]{rel_path}[/cyan]")
+            console.print(f"  → [green]{account.name}[/green] ({reason})")
+
+            if typer.confirm("  Set as statement inbox?", default=True):
+                db.set_statement_inbox(account.id, str(pdf_dir))
+                console.print("  [green]✓ Saved[/green]\n")
+                matched_count += 1
+            else:
+                console.print("  [dim]Skipped[/dim]\n")
+                skipped_count += 1
+        else:
+            console.print(f"[dim]{rel_path}[/dim]")
+            console.print("  [yellow]No match found[/yellow]\n")
+            skipped_count += 1
+
+    console.print(f"\n[green]Matched: {matched_count}[/green]  [dim]Skipped: {skipped_count}[/dim]")
+
+
+# Statements subcommands
 
 
 def match_pdf_to_account(pdf_path: Path, accounts: list[Account]) -> Account | None:
