@@ -18,7 +18,8 @@ class StatementTransaction(BaseModel):
 class StatementData(BaseModel):
     """Parsed data from a bank statement."""
 
-    statement_date: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
     account_name: str | None = None
     account_number_last4: str | None = None
     starting_balance: float | None = None
@@ -30,12 +31,13 @@ EXTRACTION_PROMPT = """\
 You are a financial document parser. Extract structured data from the following bank/credit card statement text.
 
 Extract:
-1. Statement date or period (if available)
-2. Account name or type (if available)
-3. Last 4 digits of account number (if available)
-4. Starting/opening balance
-5. Ending/closing balance
-6. All transactions with date, description, and amount
+1. Statement period start date (YYYY-MM-DD format)
+2. Statement period end date (YYYY-MM-DD format)
+3. Account name or type (if available)
+4. Last 4 digits of account number (if available)
+5. Starting/opening balance
+6. Ending/closing balance
+7. All transactions with date, description, and amount
 
 For transaction amounts:
 - Use NEGATIVE numbers for debits, withdrawals, purchases, fees, payments made
@@ -43,7 +45,8 @@ For transaction amounts:
 
 Return your response as a JSON object with this exact structure:
 {
-    "statement_date": "string or null",
+    "start_date": "YYYY-MM-DD or null",
+    "end_date": "YYYY-MM-DD or null",
     "account_name": "string or null",
     "account_number_last4": "string or null",
     "starting_balance": number or null,

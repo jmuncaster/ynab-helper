@@ -608,8 +608,9 @@ def statements_parse(
         else:
             console.print()
 
-    if data.statement_date:
-        console.print(f"Statement Date: [cyan]{data.statement_date}[/cyan]")
+    if data.start_date or data.end_date:
+        period = f"{data.start_date or '?'} to {data.end_date or '?'}"
+        console.print(f"Statement Period: [cyan]{period}[/cyan]")
 
     console.print()
     if data.starting_balance is not None:
