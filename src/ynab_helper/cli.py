@@ -223,8 +223,11 @@ def transactions(
     budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID")] = None,
     month: Annotated[str | None, typer.Option("--month", "-m", help="Filter by month (YYYY-MM)")] = None,
     limit: Annotated[int, typer.Option("--limit", "-n", help="Limit number of transactions")] = 50,
+    show_reconciled: Annotated[
+        bool, typer.Option("--reconciled", "-r", help="Include reconciled transactions")
+    ] = False,
 ) -> None:
-    """List transactions for an account. Account name is fuzzy matched."""
+    """List transactions for an account. Hides reconciled by default."""
     budget = get_budget_or_default(budget)
     if not budget:
         typer.echo(ctx.get_help())
@@ -274,6 +277,10 @@ def transactions(
             # Filter by end date if month specified
             if until_date:
                 txns = [t for t in txns if t.date < until_date]
+
+            # Filter out reconciled transactions unless requested
+            if not show_reconciled:
+                txns = [t for t in txns if t.cleared != "reconciled"]
 
             if not txns:
                 console.print("[yellow]No transactions found.[/yellow]")
