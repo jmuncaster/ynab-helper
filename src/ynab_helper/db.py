@@ -72,3 +72,21 @@ def get_default_budget() -> str | None:
 def set_default_budget(budget: str) -> None:
     """Set the default budget name or ID."""
     set_preference("default_budget", budget)
+
+
+def get_working_dir() -> Path:
+    """Get the working directory for temporary files."""
+    custom = get_preference("working_dir")
+    if custom:
+        path = Path(custom)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    # Default to config dir / work
+    work_dir = Path.home() / ".config" / "ynab-helper" / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    return work_dir
+
+
+def set_working_dir(path: str) -> None:
+    """Set the working directory."""
+    set_preference("working_dir", path)

@@ -499,5 +499,51 @@ def statements_list(
         console.print(f"[dim]Found {len(pdfs)} PDFs (set default budget to enable account matching)[/dim]")
 
 
+@statements_app.command("read")
+def statements_read(
+    pdf_path: Annotated[Path, typer.Argument(help="Path to PDF statement")],
+) -> None:
+    """Read a PDF statement and extract text to a file in the working directory."""
+    from pypdf import PdfReader
+
+    if not pdf_path.exists():
+        err_console.print(f"[red]Error:[/red] File '{pdf_path}' does not exist")
+        raise typer.Exit(1)
+
+    if not pdf_path.suffix.lower() == ".pdf":
+        err_console.print(f"[red]Error:[/red] File '{pdf_path}' is not a PDF")
+        raise typer.Exit(1)
+
+    # Read PDF and extract text
+    try:
+        reader = PdfReader(pdf_path)
+        text_parts = []
+        for page_num, page in enumerate(reader.pages, 1):
+            page_text = page.extract_text()
+            if page_text:
+                text_parts.append(f"--- Page {page_num} ---\n{page_text}")
+
+        if not text_parts:
+            err_console.print("[yellow]Warning:[/yellow] No text could be extracted from the PDF")
+            raise typer.Exit(1)
+
+        full_text = "\n\n".join(text_parts)
+
+    except Exception as e:
+        err_console.print(f"[red]Error:[/red] Failed to read PDF: {e}")
+        raise typer.Exit(1)
+
+    # Save to working directory
+    work_dir = db.get_working_dir()
+    output_filename = pdf_path.stem + ".txt"
+    output_path = work_dir / output_filename
+
+    output_path.write_text(full_text)
+
+    console.print(f"[green]Extracted text from[/green] [cyan]{pdf_path.name}[/cyan]")
+    console.print(f"[green]Saved to:[/green] [cyan]{output_path}[/cyan]")
+    console.print(f"[dim]{len(reader.pages)} pages, {len(full_text)} characters[/dim]")
+
+
 if __name__ == "__main__":
     app()

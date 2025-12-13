@@ -29,3 +29,5 @@ htmlcov/
 
 # OS
 .DS_Store
+
+working_dir
