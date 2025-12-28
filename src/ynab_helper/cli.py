@@ -229,7 +229,7 @@ def recon_status(
     budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID")] = None,
     show_all: Annotated[bool, typer.Option("--all", "-a", help="Show all accounts (including tracking)")] = False,
 ) -> None:
-    """Show last reconciliation date for each account."""
+    """Show last reconciled transaction date for each account."""
     budget = get_budget_or_default(budget)
     opts = _require_or_help(ctx, budget=budget)
     try:
@@ -246,53 +246,59 @@ def recon_status(
                 console.print("[yellow]No accounts found.[/yellow]")
                 return
 
-            # For each account, get oldest unreconciled transaction
+            # For each account, find last reconciled and oldest unreconciled transaction
             results: list[tuple[Account, str | None, str | None]] = []
             for account in account_list:
-                # Get transactions (non-reconciled only)
                 txns = client.get_transactions(budget_id, account.id)
+
+                reconciled = [t for t in txns if t.cleared == "reconciled"]
                 unreconciled = [t for t in txns if t.cleared != "reconciled"]
+
+                # Most recent reconciled transaction date
+                last_reconciled_txn = None
+                if reconciled:
+                    reconciled.sort(key=lambda t: t.date, reverse=True)
+                    last_reconciled_txn = reconciled[0].date
 
                 # Oldest unreconciled transaction date
                 oldest_unreconciled = None
                 if unreconciled:
-                    # Sort by date ascending
                     unreconciled.sort(key=lambda t: t.date)
                     oldest_unreconciled = unreconciled[0].date
 
-                # API last_reconciled_at
-                last_reconciled = None
-                if account.last_reconciled_at:
-                    # Parse ISO timestamp to just date
-                    last_reconciled = account.last_reconciled_at[:10]
+                results.append((account, last_reconciled_txn, oldest_unreconciled))
 
-                results.append((account, last_reconciled, oldest_unreconciled))
-
-            # Sort by oldest unreconciled (most stale first)
-            results.sort(key=lambda r: r[2] or "9999-99-99")
+            # Sort by last reconciled (oldest first - most stale at top)
+            results.sort(key=lambda r: r[1] or "0000-00-00")
 
             table = Table(title=f"Reconciliation Status - {opts['budget']}")
             table.add_column("Account", style="cyan")
-            table.add_column("Last Reconciled", justify="center")
+            table.add_column("Last Reconciled Txn", justify="center")
             table.add_column("Oldest Unreconciled", justify="center")
             table.add_column("Cleared Balance", justify="right")
 
-            for account, last_recon, oldest_unrecon in results:
-                # Color code based on staleness
-                if oldest_unrecon:
-                    days_old = (datetime.now() - datetime.fromisoformat(oldest_unrecon)).days
-                    if days_old > 30:
-                        oldest_display = f"[red]{oldest_unrecon}[/red]"
-                    elif days_old > 14:
-                        oldest_display = f"[yellow]{oldest_unrecon}[/yellow]"
+            for account, last_recon_txn, oldest_unrecon in results:
+                # Color code last reconciled based on age
+                if last_recon_txn:
+                    days_since = (datetime.now() - datetime.fromisoformat(last_recon_txn)).days
+                    if days_since > 60:
+                        last_recon_display = f"[red]{last_recon_txn}[/red]"
+                    elif days_since > 30:
+                        last_recon_display = f"[yellow]{last_recon_txn}[/yellow]"
                     else:
-                        oldest_display = f"[green]{oldest_unrecon}[/green]"
+                        last_recon_display = f"[green]{last_recon_txn}[/green]"
+                else:
+                    last_recon_display = "[dim]Never[/dim]"
+
+                # Oldest unreconciled
+                if oldest_unrecon:
+                    oldest_display = oldest_unrecon
                 else:
                     oldest_display = "[green]✓ All reconciled[/green]"
 
                 table.add_row(
                     account.name,
-                    last_recon or "[dim]-[/dim]",
+                    last_recon_display,
                     oldest_display,
                     format_currency(account.cleared_balance_dollars),
                 )
@@ -901,6 +907,156 @@ def statements_parse(
         json_path = work_dir / (pdf_path.stem + ".json")
         json_path.write_text(data.model_dump_json(indent=2))
         console.print(f"\n[green]Saved JSON to:[/green] [cyan]{json_path}[/cyan]")
+
+
+@statements_app.command("balances")
+def statements_balances(
+    directory: Annotated[Path, typer.Argument(help="Directory to search for PDF statements")],
+    parse: Annotated[bool, typer.Option("--parse", "-p", help="Parse unparsed PDFs (uses Claude)")] = False,
+) -> None:
+    """List starting and ending balances for all PDF statements in a directory."""
+    from pypdf import PdfReader
+
+    from ynab_helper.statement_parser import parse_statement
+
+    if not directory.exists():
+        err_console.print(f"[red]Error:[/red] Directory '{directory}' does not exist")
+        raise typer.Exit(1)
+
+    if not directory.is_dir():
+        err_console.print(f"[red]Error:[/red] '{directory}' is not a directory")
+        raise typer.Exit(1)
+
+    # Find all PDFs recursively
+    pdfs = sorted(directory.rglob("*.pdf"))
+
+    if not pdfs:
+        console.print("[yellow]No PDF files found.[/yellow]")
+        return
+
+    console.print(f"Found [cyan]{len(pdfs)}[/cyan] PDF files\n")
+
+    # Collect results: (pdf_path, start_date, end_date, starting_balance, ending_balance, source)
+    results: list[tuple[Path, str | None, str | None, float | None, float | None, str]] = []
+    parsed_count = 0
+    cached_count = 0
+    skipped_count = 0
+
+    for pdf in pdfs:
+        pdf_path_str = str(pdf.resolve())
+
+        # Check if already in database
+        existing = db.get_statement_by_path(pdf_path_str)
+        if existing:
+            results.append((
+                pdf,
+                existing.start_date,
+                existing.end_date,
+                existing.starting_balance,
+                existing.ending_balance,
+                "cached",
+            ))
+            cached_count += 1
+            continue
+
+        # Not in database - parse if requested
+        if parse:
+            console.print(f"[dim]Parsing:[/dim] {pdf.name}")
+            try:
+                reader = PdfReader(pdf)
+                text_parts = []
+                for page in reader.pages:
+                    page_text = page.extract_text()
+                    if page_text:
+                        text_parts.append(page_text)
+
+                if not text_parts:
+                    console.print(f"  [yellow]Warning: No text extracted[/yellow]")
+                    results.append((pdf, None, None, None, None, "no text"))
+                    skipped_count += 1
+                    continue
+
+                full_text = "\n\n".join(text_parts)
+                data = parse_statement(full_text)
+
+                # Optionally save to database if we can figure out account
+                # For now, just show the data without saving
+                results.append((
+                    pdf,
+                    data.start_date,
+                    data.end_date,
+                    data.starting_balance,
+                    data.ending_balance,
+                    "parsed",
+                ))
+                parsed_count += 1
+
+            except Exception as e:
+                console.print(f"  [red]Error:[/red] {e}")
+                results.append((pdf, None, None, None, None, "error"))
+                skipped_count += 1
+        else:
+            results.append((pdf, None, None, None, None, "not parsed"))
+            skipped_count += 1
+
+    # Sort results by end_date (most recent first), then by filename
+    def sort_key(r: tuple) -> tuple:
+        pdf_path, start_date, end_date, _, _, _ = r
+        # Sort by end_date descending (None goes last), then by filename
+        return (end_date or "0000-00-00", str(pdf_path.name))
+
+    results.sort(key=sort_key, reverse=True)
+
+    # Display results table
+    table = Table(title=f"Statement Balances - {directory}")
+    table.add_column("File", style="cyan", max_width=50)
+    table.add_column("Period", style="dim")
+    table.add_column("Starting", justify="right")
+    table.add_column("Ending", justify="right")
+    table.add_column("Source", style="dim")
+
+    for pdf_path, start_date, end_date, starting_bal, ending_bal, source in results:
+        # Format file path relative to search directory
+        try:
+            rel_path = pdf_path.relative_to(directory)
+        except ValueError:
+            rel_path = pdf_path
+
+        # Format period
+        if start_date and end_date:
+            period = f"{start_date} → {end_date}"
+        elif end_date:
+            period = f"→ {end_date}"
+        elif start_date:
+            period = f"{start_date} →"
+        else:
+            period = "[dim]—[/dim]"
+
+        # Format balances
+        if starting_bal is not None:
+            start_display = format_currency(starting_bal)
+        else:
+            start_display = "[dim]—[/dim]"
+
+        if ending_bal is not None:
+            end_display = format_currency(ending_bal)
+        else:
+            end_display = "[dim]—[/dim]"
+
+        # Source styling
+        if source == "cached":
+            source_display = "[green]cached[/green]"
+        elif source == "parsed":
+            source_display = "[cyan]parsed[/cyan]"
+        elif source == "not parsed":
+            source_display = "[yellow]not parsed[/yellow]"
+        else:
+            source_display = f"[red]{source}[/red]"
+
+        table.add_row(str(rel_path), period, start_display, end_display, source_display)
+
+    console.print(table)
+    console.print(f"\n[dim]Cached: {cached_count}  Parsed: {parsed_count}  Skipped: {skipped_count}[/dim]")
 
 
 @statements_app.command("process-all")
