@@ -912,7 +912,8 @@ def statements_parse(
 @statements_app.command("balances")
 def statements_balances(
     directory: Annotated[Path, typer.Argument(help="Directory to search for PDF statements")],
-    parse: Annotated[bool, typer.Option("--parse", "-p", help="Parse unparsed PDFs (uses Claude)")] = False,
+    parse: Annotated[bool, typer.Option("--parse", "-p", help="Parse uncached PDFs (uses Claude)")] = False,
+    force: Annotated[bool, typer.Option("--force", "-f", help="Re-parse already cached statements")] = False,
     budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID (for account matching)")] = None,
 ) -> None:
     """List starting and ending balances for all PDF statements in a directory."""
@@ -962,7 +963,7 @@ def statements_balances(
 
         # Check if already in database
         existing = db.get_statement_by_path(pdf_path_str)
-        if existing:
+        if existing and not force:
             # Calculate total credits (positive amounts = payments received/deposits)
             total_payments: float | None = None
             if existing.transactions_json:
@@ -983,7 +984,7 @@ def statements_balances(
             cached_count += 1
             continue
 
-        # Not in database - parse if requested
+        # Not in database (or force re-parse) - parse if requested
         if parse:
             console.print(f"[dim]Parsing:[/dim] {pdf.name}")
             try:
