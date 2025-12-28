@@ -913,8 +913,11 @@ def statements_parse(
 def statements_balances(
     directory: Annotated[Path, typer.Argument(help="Directory to search for PDF statements")],
     parse: Annotated[bool, typer.Option("--parse", "-p", help="Parse unparsed PDFs (uses Claude)")] = False,
+    budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID (for account matching)")] = None,
 ) -> None:
     """List starting and ending balances for all PDF statements in a directory."""
+    import json
+
     from pypdf import PdfReader
 
     from ynab_helper.statement_parser import parse_statement
@@ -936,11 +939,23 @@ def statements_balances(
 
     console.print(f"Found [cyan]{len(pdfs)}[/cyan] PDF files\n")
 
-    # Collect results: (pdf_path, start_date, end_date, starting_balance, ending_balance, source)
-    results: list[tuple[Path, str | None, str | None, float | None, float | None, str]] = []
+    # Get accounts for matching PDFs (needed for saving parsed results)
+    accounts: list[Account] = []
+    budget = get_budget_or_default(budget)
+    if budget:
+        try:
+            with get_client() as client:
+                budget_id = resolve_budget_id(client, budget)
+                accounts = client.get_accounts(budget_id)
+        except YNABError as e:
+            err_console.print(f"[yellow]Warning:[/yellow] Could not fetch accounts: {e}")
+
+    # Collect results: (pdf_path, start_date, end_date, starting_balance, ending_balance, total_payments, source)
+    results: list[tuple[Path, str | None, str | None, float | None, float | None, float | None, str]] = []
     parsed_count = 0
     cached_count = 0
     skipped_count = 0
+    saved_count = 0
 
     for pdf in pdfs:
         pdf_path_str = str(pdf.resolve())
@@ -948,12 +963,21 @@ def statements_balances(
         # Check if already in database
         existing = db.get_statement_by_path(pdf_path_str)
         if existing:
+            # Calculate total credits (positive amounts = payments received/deposits)
+            total_payments: float | None = None
+            if existing.transactions_json:
+                try:
+                    transactions = json.loads(existing.transactions_json)
+                    total_payments = sum(t.get("amount", 0) for t in transactions if t.get("amount", 0) > 0)
+                except (json.JSONDecodeError, TypeError):
+                    pass
             results.append((
                 pdf,
                 existing.start_date,
                 existing.end_date,
                 existing.starting_balance,
                 existing.ending_balance,
+                total_payments,
                 "cached",
             ))
             cached_count += 1
@@ -971,37 +995,58 @@ def statements_balances(
                         text_parts.append(page_text)
 
                 if not text_parts:
-                    console.print(f"  [yellow]Warning: No text extracted[/yellow]")
-                    results.append((pdf, None, None, None, None, "no text"))
+                    console.print("  [yellow]Warning: No text extracted[/yellow]")
+                    results.append((pdf, None, None, None, None, None, "no text"))
                     skipped_count += 1
                     continue
 
                 full_text = "\n\n".join(text_parts)
                 data = parse_statement(full_text)
 
-                # Optionally save to database if we can figure out account
-                # For now, just show the data without saving
+                # Calculate total credits (positive amounts = payments received/deposits)
+                total_payments = (
+                    sum(t.amount for t in data.transactions if t.amount > 0) if data.transactions else None
+                )
+
+                # Try to match PDF to an account and save to database
+                matched_account = match_pdf_to_account(pdf, accounts) if accounts else None
+                if matched_account:
+                    transactions_json = json.dumps([t.model_dump() for t in data.transactions])
+                    db.save_statement(
+                        account_id=matched_account.id,
+                        pdf_path=pdf_path_str,
+                        start_date=data.start_date,
+                        end_date=data.end_date,
+                        starting_balance=data.starting_balance,
+                        ending_balance=data.ending_balance,
+                        transactions_json=transactions_json,
+                        parsed_at=datetime.now().isoformat(),
+                    )
+                    saved_count += 1
+                    console.print(f"  [green]✓ Saved[/green] → {matched_account.name}")
+
                 results.append((
                     pdf,
                     data.start_date,
                     data.end_date,
                     data.starting_balance,
                     data.ending_balance,
+                    total_payments,
                     "parsed",
                 ))
                 parsed_count += 1
 
             except Exception as e:
                 console.print(f"  [red]Error:[/red] {e}")
-                results.append((pdf, None, None, None, None, "error"))
+                results.append((pdf, None, None, None, None, None, "error"))
                 skipped_count += 1
         else:
-            results.append((pdf, None, None, None, None, "not parsed"))
+            results.append((pdf, None, None, None, None, None, "not parsed"))
             skipped_count += 1
 
     # Sort results by end_date (most recent first), then by filename
     def sort_key(r: tuple) -> tuple:
-        pdf_path, start_date, end_date, _, _, _ = r
+        pdf_path, start_date, end_date, _, _, _, _ = r
         # Sort by end_date descending (None goes last), then by filename
         return (end_date or "0000-00-00", str(pdf_path.name))
 
@@ -1013,9 +1058,10 @@ def statements_balances(
     table.add_column("Period", style="dim")
     table.add_column("Starting", justify="right")
     table.add_column("Ending", justify="right")
+    table.add_column("Credits", justify="right")
     table.add_column("Source", style="dim")
 
-    for pdf_path, start_date, end_date, starting_bal, ending_bal, source in results:
+    for pdf_path, start_date, end_date, starting_bal, ending_bal, total_pmts, source in results:
         # Format file path relative to search directory
         try:
             rel_path = pdf_path.relative_to(directory)
@@ -1043,6 +1089,11 @@ def statements_balances(
         else:
             end_display = "[dim]—[/dim]"
 
+        if total_pmts is not None:
+            total_display = format_currency(total_pmts)
+        else:
+            total_display = "[dim]—[/dim]"
+
         # Source styling
         if source == "cached":
             source_display = "[green]cached[/green]"
@@ -1053,10 +1104,14 @@ def statements_balances(
         else:
             source_display = f"[red]{source}[/red]"
 
-        table.add_row(str(rel_path), period, start_display, end_display, source_display)
+        table.add_row(str(rel_path), period, start_display, end_display, total_display, source_display)
 
     console.print(table)
-    console.print(f"\n[dim]Cached: {cached_count}  Parsed: {parsed_count}  Skipped: {skipped_count}[/dim]")
+    summary = f"Cached: {cached_count}  Parsed: {parsed_count}"
+    if saved_count:
+        summary += f"  [green]Saved: {saved_count}[/green]"
+    summary += f"  Skipped: {skipped_count}"
+    console.print(f"\n[dim]{summary}[/dim]")
 
 
 @statements_app.command("process-all")
