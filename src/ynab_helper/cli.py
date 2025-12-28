@@ -1054,19 +1054,24 @@ def statements_balances(
 
     # Display results table
     table = Table(title=f"Statement Balances - {directory}")
-    table.add_column("File", style="cyan", max_width=50)
+    table.add_column("Month", style="cyan")
     table.add_column("Period", style="dim")
+    table.add_column("File", style="dim", max_width=50)
     table.add_column("Starting", justify="right")
     table.add_column("Ending", justify="right")
     table.add_column("Credits", justify="right")
     table.add_column("Source", style="dim")
 
     for pdf_path, start_date, end_date, starting_bal, ending_bal, total_pmts, source in results:
-        # Format file path relative to search directory
-        try:
-            rel_path = pdf_path.relative_to(directory)
-        except ValueError:
-            rel_path = pdf_path
+        # Format month from end_date
+        if end_date:
+            try:
+                dt = datetime.strptime(end_date, "%Y-%m-%d")
+                month_display = dt.strftime("%b %Y")
+            except ValueError:
+                month_display = end_date[:7] if len(end_date) >= 7 else end_date
+        else:
+            month_display = "[dim]—[/dim]"
 
         # Format period
         if start_date and end_date:
@@ -1077,6 +1082,12 @@ def statements_balances(
             period = f"{start_date} →"
         else:
             period = "[dim]—[/dim]"
+
+        # Format file path relative to search directory
+        try:
+            rel_path = pdf_path.relative_to(directory)
+        except ValueError:
+            rel_path = pdf_path
 
         # Format balances
         if starting_bal is not None:
@@ -1104,7 +1115,7 @@ def statements_balances(
         else:
             source_display = f"[red]{source}[/red]"
 
-        table.add_row(str(rel_path), period, start_display, end_display, total_display, source_display)
+        table.add_row(month_display, period, str(rel_path), start_display, end_display, total_display, source_display)
 
     console.print(table)
     summary = f"Cached: {cached_count}  Parsed: {parsed_count}"
