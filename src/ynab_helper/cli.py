@@ -834,13 +834,29 @@ def statements_read(
     console.print(f"[dim]{len(reader.pages)} pages, {len(full_text)} characters[/dim]")
 
 
+def _detect_account_from_path(pdf_path: Path) -> db.Account | None:
+    """Auto-detect which account a PDF belongs to by checking if it's inside a configured inbox."""
+    resolved = str(pdf_path.resolve())
+    for account in db.get_local_accounts():
+        for inbox in db.get_account_inboxes(account.id):
+            if resolved.startswith(inbox):
+                return account
+    return None
+
+
 @statements_app.command("parse")
 def statements_parse(
     pdf_path: Annotated[Path, typer.Argument(help="Path to PDF statement")],
     save_json: Annotated[bool, typer.Option("--json", "-j", help="Save parsed data as JSON")] = False,
-    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "openai",
+    save: Annotated[bool, typer.Option("--save", "-s", help="Save parsed data to the local database")] = False,
+    account: Annotated[
+        str | None, typer.Option("--account", "-a", help="Account name (fuzzy match) for --save")
+    ] = None,
+    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "claude",
 ) -> None:
     """Parse a PDF statement to extract balances and transactions."""
+    import json
+
     if not pdf_path.exists():
         err_console.print(f"[red]Error:[/red] File '{pdf_path}' does not exist")
         raise typer.Exit(1)
@@ -942,6 +958,41 @@ def statements_parse(
         json_path.write_text(data.model_dump_json(indent=2))
         console.print(f"\n[green]Saved JSON to:[/green] [cyan]{json_path}[/cyan]")
 
+    # Save to database if requested
+    if save:
+        # Resolve account: explicit flag, or auto-detect from inbox paths
+        matched_account: db.Account | None = None
+        if account:
+            local_accounts = db.get_local_accounts()
+            account_objs = [type("A", (), {"id": a.id, "name": a.name}) for a in local_accounts]
+            matched = fuzzy_find_account(account_objs, account)  # type: ignore[arg-type]
+            if matched:
+                matched_account = db.get_account_by_id(matched.id)
+            if not matched_account:
+                err_console.print(f"[red]Error:[/red] No account matching '{account}'")
+                raise typer.Exit(1)
+        else:
+            matched_account = _detect_account_from_path(pdf_path)
+            if matched_account:
+                console.print(f"\n[dim]Auto-detected account:[/dim] [cyan]{matched_account.name}[/cyan]")
+            else:
+                err_console.print("[red]Error:[/red] Could not auto-detect account from path")
+                err_console.print("Use --account to specify manually")
+                raise typer.Exit(1)
+
+        transactions_json = json.dumps([t.model_dump() for t in data.transactions])
+        db.save_statement(
+            account_id=matched_account.id,
+            pdf_path=str(pdf_path.resolve()),
+            start_date=data.start_date,
+            end_date=data.end_date,
+            starting_balance=data.starting_balance,
+            ending_balance=data.ending_balance,
+            transactions_json=transactions_json,
+            parsed_at=datetime.now().isoformat(),
+        )
+        console.print(f"\n[green]Saved to database:[/green] {matched_account.name} ({len(data.transactions)} txns)")
+
 
 @statements_app.command("balances")
 def statements_balances(
@@ -952,7 +1003,7 @@ def statements_balances(
         str | None, typer.Option("--budget", "-b", help="Budget name or ID (for account matching)")
     ] = None,
     workers: Annotated[int, typer.Option("--workers", "-w", help="Number of parallel workers for parsing")] = 5,
-    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "openai",
+    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "claude",
 ) -> None:
     """List starting and ending balances for all PDF statements in a directory."""
     import json
@@ -1506,7 +1557,7 @@ def statements_find(
 def statements_process_all(
     force: Annotated[bool, typer.Option("--force", "-f", help="Re-process already parsed statements")] = False,
     workers: Annotated[int, typer.Option("--workers", "-w", help="Number of parallel workers for parsing")] = 5,
-    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "openai",
+    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "claude",
 ) -> None:
     """Process all PDF statements for accounts with configured inboxes."""
     import json
