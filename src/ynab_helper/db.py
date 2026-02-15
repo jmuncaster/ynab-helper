@@ -32,7 +32,14 @@ class Account(SQLModel, table=True):
     id: str = Field(primary_key=True)
     budget_id: str
     name: str
-    statement_inbox: str | None = None
+
+
+class StatementInbox(SQLModel, table=True):
+    """Statement inbox path for an account. Multiple paths per account are supported."""
+
+    id: int | None = Field(default=None, primary_key=True)
+    account_id: str = Field(index=True)
+    inbox_path: str
 
 
 class Statement(SQLModel, table=True):
@@ -156,12 +163,45 @@ def get_account_by_id(account_id: str) -> Account | None:
         return session.get(Account, account_id)
 
 
-def set_statement_inbox(account_id: str, inbox_path: str | None) -> bool:
-    """Set the statement inbox path for an account. Returns True if account exists."""
+def get_account_inboxes(account_id: str) -> list[str]:
+    """Return all inbox paths for an account."""
     with Session(get_engine()) as session:
+        rows = session.exec(select(StatementInbox).where(StatementInbox.account_id == account_id)).all()
+        return [row.inbox_path for row in rows]
+
+
+def add_statement_inbox(account_id: str, inbox_path: str) -> bool:
+    """Add an inbox path for an account. Skips if duplicate. Returns True if added."""
+    with Session(get_engine()) as session:
+        # Check account exists
         account = session.get(Account, account_id)
-        if account:
-            account.statement_inbox = inbox_path
+        if not account:
+            return False
+
+        # Check for duplicate
+        existing = session.exec(
+            select(StatementInbox).where(
+                StatementInbox.account_id == account_id, StatementInbox.inbox_path == inbox_path
+            )
+        ).first()
+        if existing:
+            return False
+
+        session.add(StatementInbox(account_id=account_id, inbox_path=inbox_path))
+        session.commit()
+        return True
+
+
+def remove_statement_inbox(account_id: str, inbox_path: str) -> bool:
+    """Remove an inbox path for an account. Returns True if it existed."""
+    with Session(get_engine()) as session:
+        existing = session.exec(
+            select(StatementInbox).where(
+                StatementInbox.account_id == account_id, StatementInbox.inbox_path == inbox_path
+            )
+        ).first()
+        if existing:
+            session.delete(existing)
             session.commit()
             return True
         return False

@@ -158,6 +158,14 @@ class YNABClient:
         data = self._request("GET", f"/budgets/{budget_id}/accounts")
         return [Account.from_api(a) for a in data["data"]["accounts"]]
 
+    def get_account(self, budget_id: str, account_id: str) -> Account | None:
+        """Get a single account by ID."""
+        try:
+            data = self._request("GET", f"/budgets/{budget_id}/accounts/{account_id}")
+            return Account.from_api(data["data"]["account"])
+        except YNABError:
+            return None
+
     def get_account_by_name(self, budget_id: str, name: str) -> Account | None:
         """Get an account by name (case-insensitive)."""
         accounts = self.get_accounts(budget_id)

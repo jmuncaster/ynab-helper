@@ -530,14 +530,17 @@ def local_list() -> None:
         console.print("Run: ynab local sync")
         return
 
-    table = Table(title="Local Accounts")
-    table.add_column("Name", style="cyan")
-    table.add_column("Statement Inbox", style="dim")
-    table.add_column("ID", style="dim", max_width=36)
+    table = Table(title="Local Accounts", show_lines=True)
+    table.add_column("Name", style="cyan", no_wrap=True)
+    table.add_column("Statement Inboxes", style="dim")
 
     for account in accounts:
-        inbox = account.statement_inbox or "[dim]-[/dim]"
-        table.add_row(account.name, inbox, account.id)
+        inboxes = db.get_account_inboxes(account.id)
+        if inboxes:
+            inbox_display = "\n".join(inboxes)
+        else:
+            inbox_display = "[dim]-[/dim]"
+        table.add_row(account.name, inbox_display)
 
     console.print(table)
 
@@ -547,8 +550,9 @@ def local_set_inbox(
     ctx: typer.Context,
     account: Annotated[str | None, typer.Argument(help="Account name (fuzzy match)")] = None,
     path: Annotated[str | None, typer.Option("--path", "-p", help="Path to statement inbox directory")] = None,
+    remove: Annotated[bool, typer.Option("--remove", "-r", help="Remove the specified inbox path")] = False,
 ) -> None:
-    """Set the statement inbox directory for an account."""
+    """Add or remove a statement inbox directory for an account. Multiple paths are supported."""
     args = _require_or_help(ctx, account=account, path=path)
     account = args["account"]
     path = args["path"]
@@ -573,16 +577,35 @@ def local_set_inbox(
         err_console.print(f"[red]Error:[/red] No account matching '{account}'")
         raise typer.Exit(1)
 
-    # Validate path exists
     inbox_path = Path(path).expanduser().resolve()
-    if not inbox_path.is_dir():
-        err_console.print(f"[red]Error:[/red] Directory does not exist: {inbox_path}")
-        raise typer.Exit(1)
 
-    # Set the inbox
-    db.set_statement_inbox(matched.id, str(inbox_path))
-    console.print(f"[green]Set statement inbox for[/green] [cyan]{matched.name}[/cyan]")
-    console.print(f"  → {inbox_path}")
+    if remove:
+        if db.remove_statement_inbox(matched.id, str(inbox_path)):
+            console.print(f"[green]Removed inbox for[/green] [cyan]{matched.name}[/cyan]")
+            console.print(f"  ✗ {inbox_path}")
+        else:
+            err_console.print(f"[yellow]Path not found in inboxes for {matched.name}:[/yellow] {inbox_path}")
+            raise typer.Exit(1)
+    else:
+        # Validate path exists
+        if not inbox_path.is_dir():
+            err_console.print(f"[red]Error:[/red] Directory does not exist: {inbox_path}")
+            raise typer.Exit(1)
+
+        if db.add_statement_inbox(matched.id, str(inbox_path)):
+            console.print(f"[green]Added inbox for[/green] [cyan]{matched.name}[/cyan]")
+            console.print(f"  + {inbox_path}")
+        else:
+            console.print(f"[yellow]Inbox already exists for {matched.name}:[/yellow] {inbox_path}")
+
+    # Show current inboxes
+    current = db.get_account_inboxes(matched.id)
+    if current:
+        console.print(f"\n[dim]Current inboxes for {matched.name}:[/dim]")
+        for p in current:
+            console.print(f"  [dim]→[/dim] {p}")
+    else:
+        console.print(f"\n[dim]No inboxes configured for {matched.name}[/dim]")
 
 
 def extract_4digit_codes(text: str) -> list[str]:
@@ -659,8 +682,8 @@ def local_auto_match(
             console.print(f"[cyan]{rel_path}[/cyan]")
             console.print(f"  → [green]{account.name}[/green] ({reason})")
 
-            if typer.confirm("  Set as statement inbox?", default=True):
-                db.set_statement_inbox(account.id, str(pdf_dir))
+            if typer.confirm("  Add as statement inbox?", default=True):
+                db.add_statement_inbox(account.id, str(pdf_dir))
                 console.print("  [green]✓ Saved[/green]\n")
                 matched_count += 1
             else:
@@ -815,12 +838,9 @@ def statements_read(
 def statements_parse(
     pdf_path: Annotated[Path, typer.Argument(help="Path to PDF statement")],
     save_json: Annotated[bool, typer.Option("--json", "-j", help="Save parsed data as JSON")] = False,
+    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "openai",
 ) -> None:
-    """Parse a PDF statement using Claude CLI to extract balances and transactions."""
-    from pypdf import PdfReader
-
-    from ynab_helper.statement_parser import parse_statement
-
+    """Parse a PDF statement to extract balances and transactions."""
     if not pdf_path.exists():
         err_console.print(f"[red]Error:[/red] File '{pdf_path}' does not exist")
         raise typer.Exit(1)
@@ -829,38 +849,51 @@ def statements_parse(
         err_console.print(f"[red]Error:[/red] File '{pdf_path}' is not a PDF")
         raise typer.Exit(1)
 
-    # Read PDF and extract text
-    console.print("[dim]Reading PDF...[/dim]")
-    try:
-        reader = PdfReader(pdf_path)
-        text_parts = []
-        for page in reader.pages:
-            page_text = page.extract_text()
-            if page_text:
-                text_parts.append(page_text)
+    if parser == "openai":
+        from ynab_helper.statement_parser import parse_statement_openai
 
-        if not text_parts:
-            err_console.print("[red]Error:[/red] No text could be extracted from the PDF")
+        with console.status(f"[dim]Parsing with OpenAI ({pdf_path.name})... this may take 1-2 min[/dim]"):
+            try:
+                data = parse_statement_openai(pdf_path.resolve())
+            except Exception as e:
+                err_console.print(f"[red]Error:[/red] Failed to parse statement: {e}")
+                raise typer.Exit(1)
+    else:
+        from pypdf import PdfReader
+
+        from ynab_helper.statement_parser import parse_statement
+
+        # Read PDF and extract text
+        console.print("[dim]Reading PDF...[/dim]")
+        try:
+            reader = PdfReader(pdf_path)
+            text_parts = []
+            for page in reader.pages:
+                page_text = page.extract_text()
+                if page_text:
+                    text_parts.append(page_text)
+
+            if not text_parts:
+                err_console.print("[red]Error:[/red] No text could be extracted from the PDF")
+                raise typer.Exit(1)
+
+            full_text = "\n\n".join(text_parts)
+
+        except Exception as e:
+            err_console.print(f"[red]Error:[/red] Failed to read PDF: {e}")
             raise typer.Exit(1)
 
-        full_text = "\n\n".join(text_parts)
-
-    except Exception as e:
-        err_console.print(f"[red]Error:[/red] Failed to read PDF: {e}")
-        raise typer.Exit(1)
-
-    # Parse with Claude CLI (uses `claude login` credentials)
-    console.print("[dim]Parsing statement with Claude...[/dim]")
-    try:
-        data = parse_statement(full_text)
-    except FileNotFoundError:
-        err_console.print(
-            "[red]Error:[/red] Claude CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
-        )
-        raise typer.Exit(1)
-    except Exception as e:
-        err_console.print(f"[red]Error:[/red] Failed to parse statement: {e}")
-        raise typer.Exit(1)
+        console.print("[dim]Parsing statement with Claude...[/dim]")
+        try:
+            data = parse_statement(full_text)
+        except FileNotFoundError:
+            err_console.print(
+                "[red]Error:[/red] Claude CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
+            )
+            raise typer.Exit(1)
+        except Exception as e:
+            err_console.print(f"[red]Error:[/red] Failed to parse statement: {e}")
+            raise typer.Exit(1)
 
     # Display results
     console.print()
@@ -913,18 +946,21 @@ def statements_parse(
 @statements_app.command("balances")
 def statements_balances(
     directory: Annotated[Path, typer.Argument(help="Directory to search for PDF statements")],
-    parse: Annotated[bool, typer.Option("--parse", "-p", help="Parse uncached PDFs (uses Claude)")] = False,
+    parse: Annotated[bool, typer.Option("--parse", "-p", help="Parse uncached PDFs")] = False,
     force: Annotated[bool, typer.Option("--force", "-f", help="Re-parse already cached statements")] = False,
     budget: Annotated[
         str | None, typer.Option("--budget", "-b", help="Budget name or ID (for account matching)")
     ] = None,
+    workers: Annotated[int, typer.Option("--workers", "-w", help="Number of parallel workers for parsing")] = 5,
+    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "openai",
 ) -> None:
     """List starting and ending balances for all PDF statements in a directory."""
     import json
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    from pypdf import PdfReader
+    from ynab_helper.statement_parser import StatementData
 
-    from ynab_helper.statement_parser import parse_statement
+    use_openai = parser == "openai"
 
     if not directory.exists():
         err_console.print(f"[red]Error:[/red] Directory '{directory}' does not exist")
@@ -961,6 +997,15 @@ def statements_balances(
     skipped_count = 0
     saved_count = 0
 
+    # Phase 1: Collect cached results and build work items for parsing
+    @dataclass
+    class _BalanceWorkItem:
+        pdf: Path
+        pdf_path_str: str
+        full_text: str
+
+    work_items: list[_BalanceWorkItem] = []
+
     for pdf in pdfs:
         pdf_path_str = str(pdf.resolve())
 
@@ -991,34 +1036,78 @@ def statements_balances(
 
         # Not in database (or force re-parse) - parse if requested
         if parse:
-            console.print(f"[dim]Parsing:[/dim] {pdf.name}")
-            try:
-                reader = PdfReader(pdf)
-                text_parts = []
-                for page in reader.pages:
-                    page_text = page.extract_text()
-                    if page_text:
-                        text_parts.append(page_text)
+            if use_openai:
+                work_items.append(_BalanceWorkItem(pdf, pdf_path_str, ""))
+            else:
+                from pypdf import PdfReader
 
-                if not text_parts:
-                    console.print("  [yellow]Warning: No text extracted[/yellow]")
-                    results.append((pdf, None, None, None, None, None, "no text"))
+                try:
+                    reader = PdfReader(pdf)
+                    text_parts = []
+                    for page in reader.pages:
+                        page_text = page.extract_text()
+                        if page_text:
+                            text_parts.append(page_text)
+
+                    if not text_parts:
+                        console.print(f"  [yellow]Warning: No text extracted:[/yellow] {pdf.name}")
+                        results.append((pdf, None, None, None, None, None, "no text"))
+                        skipped_count += 1
+                        continue
+
+                    full_text = "\n\n".join(text_parts)
+                    work_items.append(_BalanceWorkItem(pdf, pdf_path_str, full_text))
+                except Exception as e:
+                    console.print(f"  [red]Error reading PDF:[/red] {pdf.name}: {e}")
+                    results.append((pdf, None, None, None, None, None, "error"))
+                    skipped_count += 1
+        else:
+            results.append((pdf, None, None, None, None, None, "not parsed"))
+            skipped_count += 1
+
+    # Phase 2: Parse work items in parallel
+    if work_items:
+        console.print(f"[cyan]Parsing {len(work_items)} statements with {workers} workers ({parser})...[/cyan]\n")
+
+        def _parse_balance_item(
+            item: _BalanceWorkItem,
+        ) -> tuple[_BalanceWorkItem, StatementData | None, Exception | None]:
+            """Parse a single statement in a worker thread."""
+            try:
+                if use_openai:
+                    from ynab_helper.statement_parser import parse_statement_openai
+
+                    data = parse_statement_openai(item.pdf)
+                else:
+                    from ynab_helper.statement_parser import parse_statement
+
+                    data = parse_statement(item.full_text)
+                return (item, data, None)
+            except Exception as e:
+                return (item, None, e)
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {executor.submit(_parse_balance_item, item): item for item in work_items}
+
+            for future in as_completed(futures):
+                item, data, error = future.result()
+
+                if error or data is None:
+                    console.print(f"  [red]Error:[/red] {item.pdf.name}: {error}")
+                    results.append((item.pdf, None, None, None, None, None, "error"))
                     skipped_count += 1
                     continue
 
-                full_text = "\n\n".join(text_parts)
-                data = parse_statement(full_text)
-
-                # Calculate total credits (positive amounts = payments received/deposits)
+                # Calculate total credits
                 total_payments = sum(t.amount for t in data.transactions if t.amount > 0) if data.transactions else None
 
                 # Try to match PDF to an account and save to database
-                matched_account = match_pdf_to_account(pdf, accounts) if accounts else None
+                matched_account = match_pdf_to_account(item.pdf, accounts) if accounts else None
                 if matched_account:
                     transactions_json = json.dumps([t.model_dump() for t in data.transactions])
                     db.save_statement(
                         account_id=matched_account.id,
-                        pdf_path=pdf_path_str,
+                        pdf_path=item.pdf_path_str,
                         start_date=data.start_date,
                         end_date=data.end_date,
                         starting_balance=data.starting_balance,
@@ -1027,11 +1116,11 @@ def statements_balances(
                         parsed_at=datetime.now().isoformat(),
                     )
                     saved_count += 1
-                    console.print(f"  [green]✓ Saved[/green] → {matched_account.name}")
+                    console.print(f"  [green]✓ Saved[/green] {item.pdf.name} → {matched_account.name}")
 
                 results.append(
                     (
-                        pdf,
+                        item.pdf,
                         data.start_date,
                         data.end_date,
                         data.starting_balance,
@@ -1041,14 +1130,6 @@ def statements_balances(
                     )
                 )
                 parsed_count += 1
-
-            except Exception as e:
-                console.print(f"  [red]Error:[/red] {e}")
-                results.append((pdf, None, None, None, None, None, "error"))
-                skipped_count += 1
-        else:
-            results.append((pdf, None, None, None, None, None, "not parsed"))
-            skipped_count += 1
 
     # Sort results by end_date (most recent first), then by filename
     def sort_key(r: tuple) -> tuple:
@@ -1424,80 +1505,137 @@ def statements_find(
 @statements_app.command("process-all")
 def statements_process_all(
     force: Annotated[bool, typer.Option("--force", "-f", help="Re-process already parsed statements")] = False,
+    workers: Annotated[int, typer.Option("--workers", "-w", help="Number of parallel workers for parsing")] = 5,
+    parser: Annotated[str, typer.Option("--parser", help="Parser to use: claude or openai")] = "openai",
 ) -> None:
     """Process all PDF statements for accounts with configured inboxes."""
     import json
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    from pypdf import PdfReader
+    from ynab_helper.statement_parser import StatementData
 
-    from ynab_helper.statement_parser import parse_statement
+    use_openai = parser == "openai"
 
     # Get accounts with statement inboxes
-    accounts = db.get_local_accounts()
-    accounts_with_inbox = [a for a in accounts if a.statement_inbox]
+    all_accounts = db.get_local_accounts()
+    accounts_with_inbox = [(a, db.get_account_inboxes(a.id)) for a in all_accounts]
+    accounts_with_inbox = [(a, inboxes) for a, inboxes in accounts_with_inbox if inboxes]
 
     if not accounts_with_inbox:
         console.print("[yellow]No accounts have statement inboxes configured.[/yellow]")
         console.print("Run: ynab local auto-match <path>")
         return
 
-    console.print(f"Found [cyan]{len(accounts_with_inbox)}[/cyan] accounts with statement inboxes\n")
+    console.print(f"Found [cyan]{len(accounts_with_inbox)}[/cyan] accounts with statement inboxes")
+    console.print(f"[dim]Parser: {parser}[/dim]\n")
 
-    total_processed = 0
     total_skipped = 0
-    total_errors = 0
 
-    for account in accounts_with_inbox:
-        inbox_path = Path(account.statement_inbox)  # type: ignore[arg-type]
-        if not inbox_path.exists():
-            console.print(f"[yellow]Warning:[/yellow] Inbox not found for {account.name}: {inbox_path}")
-            continue
+    # Phase 1: Collect work items
+    @dataclass
+    class _WorkItem:
+        account: db.Account
+        pdf_path: Path
+        pdf_path_str: str
+        full_text: str  # Only used for claude parser; empty string for openai
 
-        # Find all PDFs in inbox
-        pdfs = sorted(inbox_path.rglob("*.pdf"))
-        if not pdfs:
-            continue
+    work_items: list[_WorkItem] = []
+    no_text_count = 0
 
-        console.print(f"[bold]{account.name}[/bold] - {len(pdfs)} PDFs")
-
-        for pdf_path in pdfs:
-            pdf_path_str = str(pdf_path.resolve())
-
-            # Check if already processed
-            existing = db.get_statement_by_path(pdf_path_str)
-            if existing and not force:
-                console.print(f"  [dim]Skipping (already parsed):[/dim] {pdf_path.name}")
-                total_skipped += 1
+    for account, inboxes in accounts_with_inbox:
+        for inbox_dir in inboxes:
+            inbox_path = Path(inbox_dir)
+            if not inbox_path.exists():
+                console.print(f"[yellow]Warning:[/yellow] Inbox not found for {account.name}: {inbox_path}")
                 continue
 
-            console.print(f"  [cyan]Processing:[/cyan] {pdf_path.name}")
+            # Find all PDFs in inbox
+            pdfs = sorted(inbox_path.rglob("*.pdf"))
+            if not pdfs:
+                continue
 
-            try:
-                # Read PDF
-                reader = PdfReader(pdf_path)
-                text_parts = []
-                for page in reader.pages:
-                    page_text = page.extract_text()
-                    if page_text:
-                        text_parts.append(page_text)
+            console.print(f"[bold]{account.name}[/bold] ({inbox_path}) - {len(pdfs)} PDFs")
 
-                if not text_parts:
-                    console.print("    [yellow]Warning: No text extracted[/yellow]")
-                    total_errors += 1
+            for pdf_path in pdfs:
+                pdf_path_str = str(pdf_path.resolve())
+
+                # Check if already processed
+                existing = db.get_statement_by_path(pdf_path_str)
+                if existing and not force:
+                    console.print(f"  [dim]Skipping (already parsed):[/dim] {pdf_path.name}")
+                    total_skipped += 1
                     continue
 
-                full_text = "\n\n".join(text_parts)
+                if use_openai:
+                    # OpenAI parser sends the PDF directly — no text extraction needed
+                    work_items.append(_WorkItem(account, pdf_path, pdf_path_str, ""))
+                else:
+                    # Claude parser needs extracted text
+                    from pypdf import PdfReader
 
-                # Parse with Claude
-                data = parse_statement(full_text)
+                    try:
+                        reader = PdfReader(pdf_path)
+                        text_parts = []
+                        for page in reader.pages:
+                            page_text = page.extract_text()
+                            if page_text:
+                                text_parts.append(page_text)
 
-                # Convert transactions to JSON
+                        if not text_parts:
+                            console.print(f"  [yellow]Warning: No text extracted:[/yellow] {pdf_path.name}")
+                            no_text_count += 1
+                            continue
+
+                        full_text = "\n\n".join(text_parts)
+                        work_items.append(_WorkItem(account, pdf_path, pdf_path_str, full_text))
+                    except Exception as e:
+                        console.print(f"  [red]Error reading PDF:[/red] {pdf_path.name}: {e}")
+                        no_text_count += 1
+
+    if not work_items:
+        console.print(f"\n[dim]Nothing to parse. Skipped: {total_skipped}[/dim]")
+        return
+
+    console.print(f"\n[cyan]Parsing {len(work_items)} statements with {workers} workers...[/cyan]\n")
+
+    # Phase 2: Parse in parallel using ThreadPoolExecutor
+    total_processed = 0
+    total_errors = 0
+
+    def _parse_work_item(
+        item: _WorkItem,
+    ) -> tuple[_WorkItem, StatementData | None, Exception | None]:
+        """Parse a single statement in a worker thread."""
+        try:
+            if use_openai:
+                from ynab_helper.statement_parser import parse_statement_openai
+
+                data = parse_statement_openai(item.pdf_path)
+            else:
+                from ynab_helper.statement_parser import parse_statement
+
+                data = parse_statement(item.full_text)
+            return (item, data, None)
+        except Exception as e:
+            return (item, None, e)
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(_parse_work_item, item): item for item in work_items}
+
+        for future in as_completed(futures):
+            item, data, error = future.result()
+
+            if error or data is None:
+                console.print(f"  [red]Error:[/red] {item.pdf_path.name}: {error}")
+                total_errors += 1
+                continue
+
+            # Save to database in main thread
+            try:
                 transactions_json = json.dumps([t.model_dump() for t in data.transactions])
-
-                # Save to database
                 db.save_statement(
-                    account_id=account.id,
-                    pdf_path=pdf_path_str,
+                    account_id=item.account.id,
+                    pdf_path=item.pdf_path_str,
                     start_date=data.start_date,
                     end_date=data.end_date,
                     starting_balance=data.starting_balance,
@@ -1510,19 +1648,17 @@ def statements_process_all(
                 period = ""
                 if data.start_date or data.end_date:
                     period = f" ({data.start_date or '?'} to {data.end_date or '?'})"
-                console.print(f"    [green]✓[/green] {txn_count} transactions{period}")
+                console.print(f"  [green]✓[/green] {item.pdf_path.name} - {txn_count} transactions{period}")
                 total_processed += 1
-
             except Exception as e:
-                console.print(f"    [red]Error:[/red] {e}")
+                console.print(f"  [red]Error saving:[/red] {item.pdf_path.name}: {e}")
                 total_errors += 1
 
-        console.print()
-
+    console.print()
     console.print(f"[green]Processed: {total_processed}[/green]  ", end="")
     console.print(f"[dim]Skipped: {total_skipped}[/dim]  ", end="")
-    if total_errors:
-        console.print(f"[red]Errors: {total_errors}[/red]")
+    if total_errors or no_text_count:
+        console.print(f"[red]Errors: {total_errors + no_text_count}[/red]")
     else:
         console.print()
 
@@ -1543,9 +1679,15 @@ def _match_transactions(
     stmt_txns: list[dict],
     ynab_txns: list[Transaction],
     amount_tolerance: float = 0.01,
-    date_tolerance: int = 3,
+    date_tolerance: int = 5,
+    credit_card: bool = False,
 ) -> tuple[list[tuple[dict, Transaction]], list[dict], list[Transaction]]:
     """Match statement transactions against YNAB transactions using greedy scored matching.
+
+    For credit card accounts, statements use inconsistent sign conventions: purchases are
+    negative, payments are positive credits, and refunds may be negative. YNAB uses a
+    consistent convention (negative=outflow, positive=inflow). When credit_card=True,
+    amounts are compared by absolute value since the signs cannot be reliably reconciled.
 
     Returns (matched_pairs, unmatched_stmt, unmatched_ynab).
     """
@@ -1563,8 +1705,13 @@ def _match_transactions(
             stmt_date = None
 
         for yi, ynab in enumerate(ynab_txns):
-            # Amount check
-            amount_diff = abs(stmt_amount - ynab.amount_dollars)
+            # Amount check: for credit cards, compare absolute values since statement
+            # sign conventions are inconsistent (payments positive, refunds negative,
+            # purchases negative). For other accounts, require exact sign match.
+            if credit_card:
+                amount_diff = abs(abs(stmt_amount) - abs(ynab.amount_dollars))
+            else:
+                amount_diff = abs(stmt_amount - ynab.amount_dollars)
             if amount_diff > amount_tolerance:
                 continue
 
@@ -1626,7 +1773,7 @@ def statements_compare(
     amount_tolerance: Annotated[
         float, typer.Option("--amount-tolerance", help="Amount match tolerance in dollars")
     ] = 0.01,
-    date_tolerance: Annotated[int, typer.Option("--date-tolerance", help="Date match tolerance in days")] = 3,
+    date_tolerance: Annotated[int, typer.Option("--date-tolerance", help="Date match tolerance in days")] = 5,
 ) -> None:
     """Compare YNAB transactions against parsed statement transactions for a month."""
     import json
@@ -1677,52 +1824,49 @@ def statements_compare(
         err_console.print("Run: ynab statements process-all")
         raise typer.Exit(1)
 
-    # Collect statement transactions that fall within the target month
-    stmt_txns: list[dict] = []
-    overlapping_stmts = 0
+    # Find the statement whose end_date falls in the target month.
+    # This ensures we use the statement's actual billing period (e.g. Oct 28 - Nov 27)
+    # rather than the calendar month, which would cause mismatches at the edges.
+    target_stmt: db.Statement | None = None
     for stmt in statements:
-        # Check if statement period overlaps with target month
         try:
-            stmt_start = date.fromisoformat(stmt.start_date) if stmt.start_date else None
             stmt_end = date.fromisoformat(stmt.end_date) if stmt.end_date else None
         except ValueError:
             continue
+        if stmt_end and month_start <= stmt_end <= month_end:
+            target_stmt = stmt
+            break
 
-        if stmt_start and stmt_end:
-            if stmt_end < month_start or stmt_start > month_end:
-                continue  # No overlap
-        elif stmt_end:
-            if stmt_end < month_start:
-                continue
-        elif stmt_start:
-            if stmt_start > month_end:
-                continue
+    if not target_stmt:
+        err_console.print(f"[red]Error:[/red] No statement with end_date in {month} for {matched_local.name}")
+        err_console.print("[dim]Available statement periods:[/dim]")
+        for stmt in sorted(statements, key=lambda s: s.end_date or ""):
+            if stmt.start_date and stmt.end_date:
+                console.print(f"  [dim]{stmt.start_date} → {stmt.end_date}[/dim]")
+        raise typer.Exit(1)
 
-        overlapping_stmts += 1
+    # Use the statement's actual date range for both sides
+    try:
+        period_start = date.fromisoformat(target_stmt.start_date) if target_stmt.start_date else month_start
+        period_end = date.fromisoformat(target_stmt.end_date) if target_stmt.end_date else month_end
+    except ValueError:
+        period_start = month_start
+        period_end = month_end
 
-        if not stmt.transactions_json:
-            continue
+    console.print(f"[dim]Using statement period: {period_start} → {period_end}[/dim]")
 
+    # Collect all transactions from the statement
+    stmt_txns: list[dict] = []
+    if target_stmt.transactions_json:
         try:
-            transactions = json.loads(stmt.transactions_json)
+            transactions = json.loads(target_stmt.transactions_json)
+            stmt_txns = transactions
         except (json.JSONDecodeError, TypeError):
-            continue
+            pass
 
-        for txn in transactions:
-            txn_date_str = txn.get("date", "")
-            try:
-                txn_date = date.fromisoformat(txn_date_str)
-                if month_start <= txn_date <= month_end:
-                    stmt_txns.append(txn)
-            except (ValueError, TypeError):
-                continue
+    console.print(f"[dim]Found {len(stmt_txns)} statement transaction(s)[/dim]")
 
-    console.print(
-        f"[dim]Found {len(stmt_txns)} statement transaction(s) "
-        f"from {overlapping_stmts} statement(s) for {month}[/dim]"
-    )
-
-    # Fetch YNAB transactions for the same period
+    # Fetch YNAB transactions for the statement's actual period
     budget_name = get_budget_or_default(budget)
     if not budget_name:
         err_console.print("[red]Error:[/red] No budget specified and no default set")
@@ -1731,22 +1875,31 @@ def statements_compare(
     try:
         with get_client() as client:
             budget_id = resolve_budget_id(client, budget_name)
-
-            # Resolve YNAB account ID from local account's budget
             ynab_account_id = matched_local.id
 
-            ynab_txns = client.get_transactions(budget_id, ynab_account_id, since_date=str(month_start))
-            # Filter to target month
-            ynab_txns = [t for t in ynab_txns if t.date <= str(month_end)]
+            # Check if this is a credit card account (affects amount sign convention)
+            ynab_account = client.get_account(budget_id, ynab_account_id)
+            is_credit_card = ynab_account is not None and ynab_account.type == "creditCard"
+
+            ynab_txns = client.get_transactions(budget_id, ynab_account_id, since_date=str(period_start))
+            # Filter to statement period end
+            ynab_txns = [t for t in ynab_txns if t.date <= str(period_end)]
     except YNABError as e:
         err_console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
 
-    console.print(f"[dim]Found {len(ynab_txns)} YNAB transaction(s) for {month}[/dim]\n")
+    if is_credit_card:
+        console.print("[dim]Credit card account: matching by absolute value[/dim]")
+
+    console.print(f"[dim]Found {len(ynab_txns)} YNAB transaction(s) for period[/dim]\n")
 
     # Run matching
     matched_pairs, unmatched_stmt, unmatched_ynab = _match_transactions(
-        stmt_txns, ynab_txns, amount_tolerance=amount_tolerance, date_tolerance=date_tolerance
+        stmt_txns,
+        ynab_txns,
+        amount_tolerance=amount_tolerance,
+        date_tolerance=date_tolerance,
+        credit_card=is_credit_card,
     )
 
     # Summary
@@ -1790,19 +1943,19 @@ def statements_compare(
         missing_stmt_table.add_column("Status", justify="center")
 
         unmatched_ynab.sort(key=lambda t: t.date)
-        for txn in unmatched_ynab:
+        for ynab_txn in unmatched_ynab:
             status = ""
-            if txn.cleared == "reconciled":
+            if ynab_txn.cleared == "reconciled":
                 status = "[green]R[/green]"
-            elif txn.cleared == "cleared":
+            elif ynab_txn.cleared == "cleared":
                 status = "[blue]C[/blue]"
             else:
                 status = "[yellow]U[/yellow]"
 
             missing_stmt_table.add_row(
-                txn.date,
-                txn.payee_name or "[dim]—[/dim]",
-                format_currency(txn.amount_dollars),
+                ynab_txn.date,
+                ynab_txn.payee_name or "[dim]—[/dim]",
+                format_currency(ynab_txn.amount_dollars),
                 status,
             )
         console.print(missing_stmt_table)
