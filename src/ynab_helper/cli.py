@@ -1,7 +1,8 @@
 """YNAB Helper CLI."""
 
 import re
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -12,7 +13,7 @@ from rich.table import Table
 from thefuzz import fuzz, process
 
 from ynab_helper import db
-from ynab_helper.client import Account, YNABClient, YNABError
+from ynab_helper.client import Account, Transaction, YNABClient, YNABError
 
 env = Env()
 env.read_env()
@@ -914,7 +915,9 @@ def statements_balances(
     directory: Annotated[Path, typer.Argument(help="Directory to search for PDF statements")],
     parse: Annotated[bool, typer.Option("--parse", "-p", help="Parse uncached PDFs (uses Claude)")] = False,
     force: Annotated[bool, typer.Option("--force", "-f", help="Re-parse already cached statements")] = False,
-    budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID (for account matching)")] = None,
+    budget: Annotated[
+        str | None, typer.Option("--budget", "-b", help="Budget name or ID (for account matching)")
+    ] = None,
 ) -> None:
     """List starting and ending balances for all PDF statements in a directory."""
     import json
@@ -972,15 +975,17 @@ def statements_balances(
                     total_payments = sum(t.get("amount", 0) for t in transactions if t.get("amount", 0) > 0)
                 except (json.JSONDecodeError, TypeError):
                     pass
-            results.append((
-                pdf,
-                existing.start_date,
-                existing.end_date,
-                existing.starting_balance,
-                existing.ending_balance,
-                total_payments,
-                "cached",
-            ))
+            results.append(
+                (
+                    pdf,
+                    existing.start_date,
+                    existing.end_date,
+                    existing.starting_balance,
+                    existing.ending_balance,
+                    total_payments,
+                    "cached",
+                )
+            )
             cached_count += 1
             continue
 
@@ -1005,9 +1010,7 @@ def statements_balances(
                 data = parse_statement(full_text)
 
                 # Calculate total credits (positive amounts = payments received/deposits)
-                total_payments = (
-                    sum(t.amount for t in data.transactions if t.amount > 0) if data.transactions else None
-                )
+                total_payments = sum(t.amount for t in data.transactions if t.amount > 0) if data.transactions else None
 
                 # Try to match PDF to an account and save to database
                 matched_account = match_pdf_to_account(pdf, accounts) if accounts else None
@@ -1026,15 +1029,17 @@ def statements_balances(
                     saved_count += 1
                     console.print(f"  [green]✓ Saved[/green] → {matched_account.name}")
 
-                results.append((
-                    pdf,
-                    data.start_date,
-                    data.end_date,
-                    data.starting_balance,
-                    data.ending_balance,
-                    total_payments,
-                    "parsed",
-                ))
+                results.append(
+                    (
+                        pdf,
+                        data.start_date,
+                        data.end_date,
+                        data.starting_balance,
+                        data.ending_balance,
+                        total_payments,
+                        "parsed",
+                    )
+                )
                 parsed_count += 1
 
             except Exception as e:
@@ -1057,7 +1062,6 @@ def statements_balances(
     table = Table(title=f"Statement Balances - {directory}")
     table.add_column("Month", style="cyan")
     table.add_column("Period", style="dim")
-    table.add_column("File", style="dim", max_width=50)
     table.add_column("Starting", justify="right")
     table.add_column("Ending", justify="right")
     table.add_column("Credits", justify="right")
@@ -1083,12 +1087,6 @@ def statements_balances(
             period = f"{start_date} →"
         else:
             period = "[dim]—[/dim]"
-
-        # Format file path relative to search directory
-        try:
-            rel_path = pdf_path.relative_to(directory)
-        except ValueError:
-            rel_path = pdf_path
 
         # Format balances
         if starting_bal is not None:
@@ -1116,7 +1114,7 @@ def statements_balances(
         else:
             source_display = f"[red]{source}[/red]"
 
-        table.add_row(month_display, period, str(rel_path), start_display, end_display, total_display, source_display)
+        table.add_row(month_display, period, start_display, end_display, total_display, source_display)
 
     console.print(table)
     summary = f"Cached: {cached_count}  Parsed: {parsed_count}"
@@ -1124,6 +1122,303 @@ def statements_balances(
         summary += f"  [green]Saved: {saved_count}[/green]"
     summary += f"  Skipped: {skipped_count}"
     console.print(f"\n[dim]{summary}[/dim]")
+
+
+@statements_app.command("status")
+def statements_status(
+    account: Annotated[str | None, typer.Option("--account", "-a", help="Filter by account name (fuzzy)")] = None,
+    detail: Annotated[bool, typer.Option("--detail", "-d", help="Show every statement instead of summary")] = False,
+) -> None:
+    """Show parsed statement status per account."""
+
+    statements = db.get_all_statements()
+    if not statements:
+        console.print("[yellow]No parsed statements in database.[/yellow]")
+        console.print("Run: ynab statements process-all")
+        return
+
+    # Build account name lookup
+    local_accounts = {a.id: a.name for a in db.get_local_accounts()}
+
+    # Filter by account if specified
+    if account:
+        account_lower = account.lower()
+        matching_ids = {aid for aid, name in local_accounts.items() if account_lower in name.lower()}
+        if not matching_ids:
+            from thefuzz import fuzz, process as fuzz_process
+
+            names = list(local_accounts.values())
+            result = fuzz_process.extractOne(account, names, scorer=fuzz.WRatio)
+            if result and result[1] >= 60:
+                matching_ids = {aid for aid, name in local_accounts.items() if name == result[0]}
+                console.print(f"[dim]Matched account:[/dim] [cyan]{result[0]}[/cyan]\n")
+            else:
+                err_console.print(f"[red]Error:[/red] No account matching '{account}'")
+                raise typer.Exit(1)
+        statements = [s for s in statements if s.account_id in matching_ids]
+
+    if not statements:
+        console.print("[yellow]No statements found for filter.[/yellow]")
+        return
+
+    # Group by account
+    by_account: dict[str, list[db.Statement]] = {}
+    for stmt in statements:
+        name = local_accounts.get(stmt.account_id, stmt.account_id[:12])
+        by_account.setdefault(name, []).append(stmt)
+
+    # Sort each group by end_date
+    for stmts in by_account.values():
+        stmts.sort(key=lambda s: s.end_date or "0000-00-00")
+
+    if detail:
+        _statements_status_detail(by_account)
+    else:
+        _statements_status_summary(by_account)
+
+
+def _statements_status_summary(by_account: dict[str, list[db.Statement]]) -> None:
+    """Show one row per account with coverage summary."""
+    import json
+
+    table = Table(title="Statement Status by Account")
+    table.add_column("Account", style="cyan")
+    table.add_column("Statements", justify="right")
+    table.add_column("Earliest", style="dim")
+    table.add_column("Latest")
+    table.add_column("Total Txns", justify="right")
+    table.add_column("Last Parsed", style="dim")
+
+    total_statements = 0
+    total_txns = 0
+
+    for account_name in sorted(by_account):
+        stmts = by_account[account_name]
+        count = len(stmts)
+
+        # Date range (already sorted by end_date)
+        earliest = stmts[0].start_date or stmts[0].end_date or "—"
+        latest_end = stmts[-1].end_date
+        if latest_end:
+            try:
+                dt = datetime.strptime(latest_end, "%Y-%m-%d")
+                latest_display = dt.strftime("%b %Y")
+                # Color by staleness
+                days_since = (datetime.now() - dt).days
+                if days_since > 90:
+                    latest_display = f"[red]{latest_display}[/red]"
+                elif days_since > 45:
+                    latest_display = f"[yellow]{latest_display}[/yellow]"
+                else:
+                    latest_display = f"[green]{latest_display}[/green]"
+            except ValueError:
+                latest_display = latest_end
+        else:
+            latest_display = "[dim]—[/dim]"
+
+        # Format earliest
+        if earliest and earliest != "—":
+            try:
+                dt = datetime.strptime(earliest, "%Y-%m-%d")
+                earliest_display = dt.strftime("%b %Y")
+            except ValueError:
+                earliest_display = earliest
+        else:
+            earliest_display = "—"
+
+        # Total transactions
+        txn_count = 0
+        for stmt in stmts:
+            if stmt.transactions_json:
+                try:
+                    txn_count += len(json.loads(stmt.transactions_json))
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+        # Most recent parsed_at
+        last_parsed = max((s.parsed_at or "" for s in stmts), default="")
+        last_parsed_display = last_parsed[:10] if last_parsed and len(last_parsed) >= 10 else last_parsed or "—"
+
+        table.add_row(
+            account_name,
+            str(count),
+            earliest_display,
+            latest_display,
+            str(txn_count),
+            last_parsed_display,
+        )
+        total_statements += count
+        total_txns += txn_count
+
+    console.print(table)
+    console.print(
+        f"[dim]{total_statements} statement(s), {total_txns} transaction(s) "
+        f"across {len(by_account)} account(s)[/dim]"
+    )
+
+
+def _statements_status_detail(by_account: dict[str, list[db.Statement]]) -> None:
+    """Show every statement as a row."""
+    import json
+
+    table = Table(title="Parsed Statements")
+    table.add_column("Account", style="cyan")
+    table.add_column("Period", style="dim")
+    table.add_column("Starting", justify="right")
+    table.add_column("Ending", justify="right")
+    table.add_column("Txns", justify="right")
+    table.add_column("Parsed At", style="dim")
+    table.add_column("PDF", style="dim", max_width=40)
+
+    total_statements = 0
+    total_txns = 0
+
+    for account_name in sorted(by_account):
+        for stmt in by_account[account_name]:
+            # Period
+            if stmt.start_date and stmt.end_date:
+                try:
+                    dt = datetime.strptime(stmt.end_date, "%Y-%m-%d")
+                    period = dt.strftime("%b %Y")
+                except ValueError:
+                    period = f"{stmt.start_date} → {stmt.end_date}"
+            elif stmt.end_date:
+                period = stmt.end_date
+            else:
+                period = "—"
+
+            # Transaction count
+            txn_count = 0
+            if stmt.transactions_json:
+                try:
+                    txn_count = len(json.loads(stmt.transactions_json))
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            # Parsed timestamp - just show date
+            parsed_display = stmt.parsed_at[:10] if stmt.parsed_at and len(stmt.parsed_at) >= 10 else stmt.parsed_at
+
+            # PDF filename only
+            pdf_name = Path(stmt.pdf_path).name if stmt.pdf_path else "—"
+
+            table.add_row(
+                account_name,
+                period,
+                format_currency(stmt.starting_balance) if stmt.starting_balance is not None else "[dim]—[/dim]",
+                format_currency(stmt.ending_balance) if stmt.ending_balance is not None else "[dim]—[/dim]",
+                str(txn_count),
+                parsed_display,
+                pdf_name,
+            )
+            total_statements += 1
+            total_txns += txn_count
+
+    console.print(table)
+    console.print(
+        f"[dim]{total_statements} statement(s), {total_txns} transaction(s) "
+        f"across {len(by_account)} account(s)[/dim]"
+    )
+
+
+@statements_app.command("find")
+def statements_find(
+    amount: Annotated[float, typer.Argument(help="Dollar amount to search for (e.g. 42.99 or -42.99)")],
+    account: Annotated[str | None, typer.Option("--account", "-a", help="Filter by account name (fuzzy)")] = None,
+    tolerance: Annotated[float, typer.Option("--tolerance", "-t", help="Match tolerance in dollars")] = 0.01,
+    exact: Annotated[
+        bool, typer.Option("--exact", "-e", help="Match exact sign (negative=debit, positive=credit)")
+    ] = False,
+) -> None:
+    """Find transactions in parsed statements by dollar amount."""
+    import json
+
+    statements = db.get_all_statements()
+    if not statements:
+        console.print("[yellow]No parsed statements found.[/yellow]")
+        console.print("Run: ynab statements process-all")
+        return
+
+    # Build account name lookup
+    local_accounts = {a.id: a.name for a in db.get_local_accounts()}
+
+    # Filter by account if specified
+    if account:
+        account_lower = account.lower()
+        matching_ids = {aid for aid, name in local_accounts.items() if account_lower in name.lower()}
+        if not matching_ids:
+            # Try fuzzy match
+            from thefuzz import fuzz, process as fuzz_process
+
+            names = list(local_accounts.values())
+            result = fuzz_process.extractOne(account, names, scorer=fuzz.WRatio)
+            if result and result[1] >= 60:
+                matching_ids = {aid for aid, name in local_accounts.items() if name == result[0]}
+                console.print(f"[dim]Matched account:[/dim] [cyan]{result[0]}[/cyan]\n")
+            else:
+                err_console.print(f"[red]Error:[/red] No account matching '{account}'")
+                raise typer.Exit(1)
+        statements = [s for s in statements if s.account_id in matching_ids]
+
+    # Search transactions
+    hits: list[tuple[str, str | None, str, str, float]] = []  # (account_name, period, date, description, amount)
+    for stmt in statements:
+        if not stmt.transactions_json:
+            continue
+        try:
+            transactions = json.loads(stmt.transactions_json)
+        except (json.JSONDecodeError, TypeError):
+            continue
+
+        account_name = local_accounts.get(stmt.account_id, stmt.account_id[:12])
+        period = stmt.end_date
+
+        for txn in transactions:
+            txn_amount = txn.get("amount", 0)
+            if exact:
+                match = abs(txn_amount - amount) <= tolerance
+            else:
+                match = abs(abs(txn_amount) - abs(amount)) <= tolerance
+            if match:
+                hits.append(
+                    (
+                        account_name,
+                        period,
+                        txn.get("date", "?"),
+                        txn.get("description", ""),
+                        txn_amount,
+                    )
+                )
+
+    if not hits:
+        console.print(f"[yellow]No transactions found matching ${amount:.2f}[/yellow]")
+        return
+
+    # Sort by date descending
+    hits.sort(key=lambda h: h[2], reverse=True)
+
+    sign_note = " (exact sign)" if exact else ""
+    table = Table(title=f"Transactions matching ${amount:.2f}{sign_note}")
+    table.add_column("Date", style="dim")
+    table.add_column("Account", style="cyan")
+    table.add_column("Statement", style="dim")
+    table.add_column("Description", max_width=50)
+    table.add_column("Amount", justify="right")
+
+    for account_name, period, txn_date, description, txn_amount in hits:
+        # Format statement period as month
+        if period:
+            try:
+                dt = datetime.strptime(period, "%Y-%m-%d")
+                period_display = dt.strftime("%b %Y")
+            except ValueError:
+                period_display = period
+        else:
+            period_display = "—"
+
+        table.add_row(txn_date, account_name, period_display, description, format_currency(txn_amount))
+
+    console.print(table)
+    console.print(f"[dim]Found {len(hits)} matching transaction(s)[/dim]")
 
 
 @statements_app.command("process-all")
@@ -1230,6 +1525,290 @@ def statements_process_all(
         console.print(f"[red]Errors: {total_errors}[/red]")
     else:
         console.print()
+
+
+@dataclass
+class _MatchCandidate:
+    """A candidate match between a statement transaction and a YNAB transaction."""
+
+    stmt_idx: int
+    ynab_idx: int
+    amount_diff: float
+    date_diff: int  # days
+    name_score: int  # 0-100 fuzzy score
+    combined_score: float  # higher is better
+
+
+def _match_transactions(
+    stmt_txns: list[dict],
+    ynab_txns: list[Transaction],
+    amount_tolerance: float = 0.01,
+    date_tolerance: int = 3,
+) -> tuple[list[tuple[dict, Transaction]], list[dict], list[Transaction]]:
+    """Match statement transactions against YNAB transactions using greedy scored matching.
+
+    Returns (matched_pairs, unmatched_stmt, unmatched_ynab).
+    """
+    # Build all candidate pairs
+    candidates: list[_MatchCandidate] = []
+
+    for si, stmt in enumerate(stmt_txns):
+        stmt_amount = stmt.get("amount", 0.0)
+        stmt_date_str = stmt.get("date", "")
+        stmt_desc = stmt.get("description", "")
+
+        try:
+            stmt_date = date.fromisoformat(stmt_date_str)
+        except (ValueError, TypeError):
+            stmt_date = None
+
+        for yi, ynab in enumerate(ynab_txns):
+            # Amount check
+            amount_diff = abs(stmt_amount - ynab.amount_dollars)
+            if amount_diff > amount_tolerance:
+                continue
+
+            # Date check
+            try:
+                ynab_date = date.fromisoformat(ynab.date)
+            except (ValueError, TypeError):
+                continue
+
+            if stmt_date is None:
+                continue
+
+            date_diff = abs((stmt_date - ynab_date).days)
+            if date_diff > date_tolerance:
+                continue
+
+            # Name similarity
+            name_score = fuzz.token_sort_ratio(stmt_desc, ynab.payee_name or "")
+
+            # Combined score: prioritize exact amounts, then close dates, then name match
+            # Higher is better
+            combined = (100 - amount_diff * 1000) + (100 - date_diff * 20) + name_score
+
+            candidates.append(
+                _MatchCandidate(
+                    stmt_idx=si,
+                    ynab_idx=yi,
+                    amount_diff=amount_diff,
+                    date_diff=date_diff,
+                    name_score=name_score,
+                    combined_score=combined,
+                )
+            )
+
+    # Greedy assignment: best score first, each transaction matched at most once
+    candidates.sort(key=lambda c: c.combined_score, reverse=True)
+    used_stmt: set[int] = set()
+    used_ynab: set[int] = set()
+    matched_pairs: list[tuple[dict, Transaction]] = []
+
+    for c in candidates:
+        if c.stmt_idx in used_stmt or c.ynab_idx in used_ynab:
+            continue
+        matched_pairs.append((stmt_txns[c.stmt_idx], ynab_txns[c.ynab_idx]))
+        used_stmt.add(c.stmt_idx)
+        used_ynab.add(c.ynab_idx)
+
+    unmatched_stmt = [t for i, t in enumerate(stmt_txns) if i not in used_stmt]
+    unmatched_ynab = [t for i, t in enumerate(ynab_txns) if i not in used_ynab]
+
+    return matched_pairs, unmatched_stmt, unmatched_ynab
+
+
+@statements_app.command("compare")
+def statements_compare(
+    account: Annotated[str, typer.Argument(help="Account name (fuzzy matched)")],
+    month: Annotated[str, typer.Option("--month", "-m", help="Month to compare (YYYY-MM)")],
+    budget: Annotated[str | None, typer.Option("--budget", "-b", help="Budget name or ID")] = None,
+    amount_tolerance: Annotated[
+        float, typer.Option("--amount-tolerance", help="Amount match tolerance in dollars")
+    ] = 0.01,
+    date_tolerance: Annotated[int, typer.Option("--date-tolerance", help="Date match tolerance in days")] = 3,
+) -> None:
+    """Compare YNAB transactions against parsed statement transactions for a month."""
+    import json
+
+    # Parse month
+    try:
+        year, mon = month.split("-")
+        year_int, mon_int = int(year), int(mon)
+        month_start = date(year_int, mon_int, 1)
+        if mon_int == 12:
+            month_end = date(year_int + 1, 1, 1) - timedelta(days=1)
+        else:
+            month_end = date(year_int, mon_int + 1, 1) - timedelta(days=1)
+    except (ValueError, IndexError):
+        err_console.print("[red]Error:[/red] Month must be in YYYY-MM format")
+        raise typer.Exit(1)
+
+    # Resolve account from local DB
+    local_accounts = db.get_local_accounts()
+    if not local_accounts:
+        err_console.print("[red]Error:[/red] No accounts synced yet. Run: ynab local sync")
+        raise typer.Exit(1)
+
+    # Fuzzy match account name against local accounts
+    account_names = [a.name for a in local_accounts]
+    result = process.extractOne(account, account_names, scorer=fuzz.WRatio)
+    matched_local: db.Account | None = None
+    if result and result[1] >= 60:
+        for a in local_accounts:
+            if a.name == result[0]:
+                matched_local = a
+                break
+
+    if not matched_local:
+        err_console.print(f"[red]Error:[/red] No account matching '{account}'")
+        console.print("\n[dim]Available accounts:[/dim]")
+        for a in local_accounts:
+            console.print(f"  [cyan]{a.name}[/cyan]")
+        raise typer.Exit(1)
+
+    if matched_local.name.lower() != account.lower():
+        console.print(f"[dim]Matched account:[/dim] [cyan]{matched_local.name}[/cyan]")
+
+    # Load statement transactions from DB
+    statements = db.get_statements_for_account(matched_local.id)
+    if not statements:
+        err_console.print(f"[red]Error:[/red] No parsed statements found for {matched_local.name}")
+        err_console.print("Run: ynab statements process-all")
+        raise typer.Exit(1)
+
+    # Collect statement transactions that fall within the target month
+    stmt_txns: list[dict] = []
+    overlapping_stmts = 0
+    for stmt in statements:
+        # Check if statement period overlaps with target month
+        try:
+            stmt_start = date.fromisoformat(stmt.start_date) if stmt.start_date else None
+            stmt_end = date.fromisoformat(stmt.end_date) if stmt.end_date else None
+        except ValueError:
+            continue
+
+        if stmt_start and stmt_end:
+            if stmt_end < month_start or stmt_start > month_end:
+                continue  # No overlap
+        elif stmt_end:
+            if stmt_end < month_start:
+                continue
+        elif stmt_start:
+            if stmt_start > month_end:
+                continue
+
+        overlapping_stmts += 1
+
+        if not stmt.transactions_json:
+            continue
+
+        try:
+            transactions = json.loads(stmt.transactions_json)
+        except (json.JSONDecodeError, TypeError):
+            continue
+
+        for txn in transactions:
+            txn_date_str = txn.get("date", "")
+            try:
+                txn_date = date.fromisoformat(txn_date_str)
+                if month_start <= txn_date <= month_end:
+                    stmt_txns.append(txn)
+            except (ValueError, TypeError):
+                continue
+
+    console.print(
+        f"[dim]Found {len(stmt_txns)} statement transaction(s) "
+        f"from {overlapping_stmts} statement(s) for {month}[/dim]"
+    )
+
+    # Fetch YNAB transactions for the same period
+    budget_name = get_budget_or_default(budget)
+    if not budget_name:
+        err_console.print("[red]Error:[/red] No budget specified and no default set")
+        raise typer.Exit(1)
+
+    try:
+        with get_client() as client:
+            budget_id = resolve_budget_id(client, budget_name)
+
+            # Resolve YNAB account ID from local account's budget
+            ynab_account_id = matched_local.id
+
+            ynab_txns = client.get_transactions(budget_id, ynab_account_id, since_date=str(month_start))
+            # Filter to target month
+            ynab_txns = [t for t in ynab_txns if t.date <= str(month_end)]
+    except YNABError as e:
+        err_console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+    console.print(f"[dim]Found {len(ynab_txns)} YNAB transaction(s) for {month}[/dim]\n")
+
+    # Run matching
+    matched_pairs, unmatched_stmt, unmatched_ynab = _match_transactions(
+        stmt_txns, ynab_txns, amount_tolerance=amount_tolerance, date_tolerance=date_tolerance
+    )
+
+    # Summary
+    summary_table = Table(title=f"Comparison Summary — {matched_local.name} — {month}", show_header=False)
+    summary_table.add_column("Metric", style="bold")
+    summary_table.add_column("Count", justify="right")
+    summary_table.add_row("Matched", f"[green]{len(matched_pairs)}[/green]")
+    summary_table.add_row(
+        "Missing from YNAB", f"[red]{len(unmatched_stmt)}[/red]" if unmatched_stmt else "[green]0[/green]"
+    )
+    summary_table.add_row(
+        "Missing from Statement",
+        f"[yellow]{len(unmatched_ynab)}[/yellow]" if unmatched_ynab else "[green]0[/green]",
+    )
+    console.print(summary_table)
+
+    # Missing from YNAB (statement transactions with no match)
+    if unmatched_stmt:
+        console.print()
+        missing_ynab_table = Table(title="Missing from YNAB (in statement, not in YNAB)")
+        missing_ynab_table.add_column("Date", style="dim")
+        missing_ynab_table.add_column("Description", style="cyan", max_width=50)
+        missing_ynab_table.add_column("Amount", justify="right")
+
+        unmatched_stmt.sort(key=lambda t: t.get("date", ""))
+        for txn in unmatched_stmt:
+            missing_ynab_table.add_row(
+                txn.get("date", "?"),
+                txn.get("description", ""),
+                format_currency(txn.get("amount", 0)),
+            )
+        console.print(missing_ynab_table)
+
+    # Missing from Statement (YNAB transactions with no match)
+    if unmatched_ynab:
+        console.print()
+        missing_stmt_table = Table(title="Missing from Statement (in YNAB, not in statement)")
+        missing_stmt_table.add_column("Date", style="dim")
+        missing_stmt_table.add_column("Payee", style="cyan", max_width=50)
+        missing_stmt_table.add_column("Amount", justify="right")
+        missing_stmt_table.add_column("Status", justify="center")
+
+        unmatched_ynab.sort(key=lambda t: t.date)
+        for txn in unmatched_ynab:
+            status = ""
+            if txn.cleared == "reconciled":
+                status = "[green]R[/green]"
+            elif txn.cleared == "cleared":
+                status = "[blue]C[/blue]"
+            else:
+                status = "[yellow]U[/yellow]"
+
+            missing_stmt_table.add_row(
+                txn.date,
+                txn.payee_name or "[dim]—[/dim]",
+                format_currency(txn.amount_dollars),
+                status,
+            )
+        console.print(missing_stmt_table)
+
+    if not unmatched_stmt and not unmatched_ynab:
+        console.print("\n[green]All transactions matched![/green]")
 
 
 if __name__ == "__main__":
