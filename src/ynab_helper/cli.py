@@ -2015,8 +2015,13 @@ def statements_compare(
 
             # Build YNAB transaction payloads
             # Group by (amount_milliunits, date) for import_id occurrence numbering
+            # Use a timestamp suffix to avoid YNAB's import_id dedup rejecting
+            # re-pushes of previously deleted transactions.
             from collections import Counter
 
+            import secrets
+
+            push_nonce = secrets.token_hex(2)  # 4 hex chars
             occurrence_counter: Counter[tuple[int, str]] = Counter()
             payloads: list[dict] = []
 
@@ -2031,7 +2036,8 @@ def statements_compare(
                 occurrence_counter[key] += 1
                 occurrence = occurrence_counter[key]
 
-                import_id = f"YNAB:{milliunits}:{txn_date}:{occurrence}"
+                # Max 36 chars. Nonce avoids YNAB rejecting re-pushes of deleted transactions.
+                import_id = f"YH:{milliunits}:{txn_date}:{occurrence}:{push_nonce}"
 
                 payloads.append(
                     {

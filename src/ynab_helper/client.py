@@ -82,6 +82,7 @@ class Transaction:
     category_name: str | None
     account_id: str
     account_name: str
+    deleted: bool
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Transaction":
@@ -97,6 +98,7 @@ class Transaction:
             category_name=data.get("category_name"),
             account_id=data["account_id"],
             account_name=data.get("account_name", ""),
+            deleted=data.get("deleted", False),
         )
 
     @property
@@ -192,7 +194,7 @@ class YNABClient:
             params["since_date"] = since_date
 
         data = self._request("GET", path, params=params)
-        return [Transaction.from_api(t) for t in data["data"]["transactions"]]
+        return [Transaction.from_api(t) for t in data["data"]["transactions"] if not t.get("deleted", False)]
 
     def create_transactions(self, budget_id: str, transactions: list[dict[str, Any]]) -> dict[str, Any]:
         """Create one or more transactions in a budget.
