@@ -2041,7 +2041,13 @@ def statements_compare(
             for txn in unmatched_stmt:
                 txn_date = txn.get("date", str(date.today()))
                 txn_amount = txn.get("amount", 0.0)
-                milliunits = int(round(txn_amount * 1000))
+                # Credit card statements use opposite sign convention from YNAB:
+                # statement has charges positive, payments negative;
+                # YNAB has charges negative (outflow), payments positive (inflow).
+                if is_credit_card:
+                    milliunits = -int(round(txn_amount * 1000))
+                else:
+                    milliunits = int(round(txn_amount * 1000))
                 description = txn.get("description", "")[:100]
 
                 # Increment occurrence for this (amount, date) pair
