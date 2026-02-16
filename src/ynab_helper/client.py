@@ -193,3 +193,14 @@ class YNABClient:
 
         data = self._request("GET", path, params=params)
         return [Transaction.from_api(t) for t in data["data"]["transactions"]]
+
+    def create_transactions(self, budget_id: str, transactions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Create one or more transactions in a budget.
+
+        Each transaction dict should contain at minimum: account_id, date, amount (milliunits).
+        Optional fields: payee_name, memo, cleared, approved, import_id.
+
+        Returns API response data containing 'transaction_ids' and 'duplicate_import_ids'.
+        """
+        data = self._request("POST", f"/budgets/{budget_id}/transactions", json={"transactions": transactions})
+        return data["data"]

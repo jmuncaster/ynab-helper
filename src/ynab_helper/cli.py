@@ -1825,6 +1825,7 @@ def statements_compare(
         float, typer.Option("--amount-tolerance", help="Amount match tolerance in dollars")
     ] = 0.01,
     date_tolerance: Annotated[int, typer.Option("--date-tolerance", help="Date match tolerance in days")] = 5,
+    push: Annotated[bool, typer.Option("--push", help="Push missing transactions to YNAB")] = False,
 ) -> None:
     """Compare YNAB transactions against parsed statement transactions for a month."""
     import json
@@ -2013,6 +2014,74 @@ def statements_compare(
 
     if not unmatched_stmt and not unmatched_ynab:
         console.print("\n[green]All transactions matched![/green]")
+
+    # Push missing transactions to YNAB
+    if push:
+        if not unmatched_stmt:
+            console.print("\n[dim]Nothing to push — no missing transactions.[/dim]")
+        else:
+            console.print(f"\n[bold]Push {len(unmatched_stmt)} transaction(s) to YNAB?[/bold]")
+            for txn in unmatched_stmt:
+                console.print(
+                    f"  {txn.get('date', '?')}  {txn.get('description', '')[:60]:<60s}  "
+                    f"{format_currency(txn.get('amount', 0))}"
+                )
+
+            if not typer.confirm("\nProceed?", default=False):
+                console.print("[dim]Aborted.[/dim]")
+                raise typer.Exit(0)
+
+            # Build YNAB transaction payloads
+            # Group by (amount_milliunits, date) for import_id occurrence numbering
+            from collections import Counter
+
+            occurrence_counter: Counter[tuple[int, str]] = Counter()
+            payloads: list[dict] = []
+
+            for txn in unmatched_stmt:
+                txn_date = txn.get("date", str(date.today()))
+                txn_amount = txn.get("amount", 0.0)
+                milliunits = int(round(txn_amount * 1000))
+                description = txn.get("description", "")[:100]
+
+                # Increment occurrence for this (amount, date) pair
+                key = (milliunits, txn_date)
+                occurrence_counter[key] += 1
+                occurrence = occurrence_counter[key]
+
+                import_id = f"YNAB:{milliunits}:{txn_date}:{occurrence}"
+
+                payloads.append(
+                    {
+                        "account_id": ynab_account_id,
+                        "date": txn_date,
+                        "amount": milliunits,
+                        "payee_name": description,
+                        "cleared": "uncleared",
+                        "approved": False,
+                        "memo": "Pushed from statement via ynab-helper",
+                        "import_id": import_id,
+                    }
+                )
+
+            # Send to YNAB
+            try:
+                with get_client() as push_client:
+                    result = push_client.create_transactions(budget_id, payloads)
+
+                created_ids = result.get("transaction_ids", [])
+                duplicate_ids = result.get("duplicate_import_ids", [])
+
+                result_table = Table(title="Push Results", show_header=False)
+                result_table.add_column("Metric", style="bold")
+                result_table.add_column("Count", justify="right")
+                result_table.add_row("Created", f"[green]{len(created_ids)}[/green]")
+                if duplicate_ids:
+                    result_table.add_row("Skipped (duplicates)", f"[yellow]{len(duplicate_ids)}[/yellow]")
+                console.print(result_table)
+            except YNABError as e:
+                err_console.print(f"[red]Error pushing transactions:[/red] {e}")
+                raise typer.Exit(1)
 
 
 if __name__ == "__main__":
