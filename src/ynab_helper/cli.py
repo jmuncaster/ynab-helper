@@ -2066,5 +2066,146 @@ def statements_compare(
                 raise typer.Exit(1)
 
 
+@statements_app.command("check")
+def statements_check(
+    account: Annotated[str, typer.Argument(help="Account name (fuzzy matched)")],
+    month: Annotated[str, typer.Option("--month", "-m", help="Month to check (YYYY-MM)")],
+) -> None:
+    """Check statement internal consistency (starting balance + debits - credits = ending balance)."""
+    import json
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+    # Parse month
+    try:
+        year, mon = month.split("-")
+        year_int, mon_int = int(year), int(mon)
+        month_start = date(year_int, mon_int, 1)
+        if mon_int == 12:
+            month_end = date(year_int + 1, 1, 1) - timedelta(days=1)
+        else:
+            month_end = date(year_int, mon_int + 1, 1) - timedelta(days=1)
+    except (ValueError, IndexError):
+        err_console.print("[red]Error:[/red] Month must be in YYYY-MM format")
+        raise typer.Exit(1)
+
+    # Resolve account from local DB
+    local_accounts = db.get_local_accounts()
+    if not local_accounts:
+        err_console.print("[red]Error:[/red] No accounts synced yet. Run: ynab local sync")
+        raise typer.Exit(1)
+
+    # Fuzzy match account name against local accounts
+    account_names = [a.name for a in local_accounts]
+    result = process.extractOne(account, account_names, scorer=fuzz.WRatio)
+    matched_local: db.Account | None = None
+    if result and result[1] >= 60:
+        for a in local_accounts:
+            if a.name == result[0]:
+                matched_local = a
+                break
+
+    if not matched_local:
+        err_console.print(f"[red]Error:[/red] No account matching '{account}'")
+        console.print("\n[dim]Available accounts:[/dim]")
+        for a in local_accounts:
+            console.print(f"  [cyan]{a.name}[/cyan]")
+        raise typer.Exit(1)
+
+    if matched_local.name.lower() != account.lower():
+        console.print(f"[dim]Matched account:[/dim] [cyan]{matched_local.name}[/cyan]")
+
+    # Load statements from DB
+    statements = db.get_statements_for_account(matched_local.id)
+    if not statements:
+        err_console.print(f"[red]Error:[/red] No parsed statements found for {matched_local.name}")
+        err_console.print("Run: ynab statements process-all")
+        raise typer.Exit(1)
+
+    # Find the statement whose end_date falls in the target month
+    target_stmt: db.Statement | None = None
+    for stmt in statements:
+        try:
+            stmt_end = date.fromisoformat(stmt.end_date) if stmt.end_date else None
+        except ValueError:
+            continue
+        if stmt_end and month_start <= stmt_end <= month_end:
+            target_stmt = stmt
+            break
+
+    if not target_stmt:
+        err_console.print(f"[red]Error:[/red] No statement with end_date in {month} for {matched_local.name}")
+        err_console.print("[dim]Available statement periods:[/dim]")
+        for stmt in sorted(statements, key=lambda s: s.end_date or ""):
+            if stmt.start_date and stmt.end_date:
+                console.print(f"  [dim]{stmt.start_date} → {stmt.end_date}[/dim]")
+        raise typer.Exit(1)
+
+    console.print(f"[dim]Statement period: {target_stmt.start_date} → {target_stmt.end_date}[/dim]")
+
+    # Load transactions
+    stmt_txns: list[dict] = []
+    if target_stmt.transactions_json:
+        try:
+            stmt_txns = json.loads(target_stmt.transactions_json)
+        except (json.JSONDecodeError, TypeError):
+            err_console.print("[red]Error:[/red] Failed to parse statement transactions JSON")
+            raise typer.Exit(1)
+
+    starting_balance = target_stmt.starting_balance
+    ending_balance = target_stmt.ending_balance
+
+    if starting_balance is None or ending_balance is None:
+        err_console.print("[red]Error:[/red] Statement is missing starting or ending balance")
+        raise typer.Exit(1)
+
+    # Compute debits and credits
+    # In credit card statements: debits (charges) are negative amounts, credits (payments) are positive
+    debits = [txn for txn in stmt_txns if txn.get("amount", 0) < 0]
+    credits = [txn for txn in stmt_txns if txn.get("amount", 0) > 0]
+
+    total_debits = sum(abs(txn["amount"]) for txn in debits)
+    total_credits = sum(txn["amount"] for txn in credits)
+
+    logger.debug("Starting balance: %.2f", starting_balance)
+    logger.debug("Total debits (%d): %.2f", len(debits), total_debits)
+    logger.debug("Total credits (%d): %.2f", len(credits), total_credits)
+
+    # Credit card reconciliation: starting + debits - credits = ending
+    computed_ending = starting_balance + total_debits - total_credits
+    discrepancy = computed_ending - ending_balance
+
+    logger.debug("Computed ending: %.2f", computed_ending)
+    logger.debug("Actual ending: %.2f", ending_balance)
+    logger.debug("Discrepancy: %.2f", discrepancy)
+
+    # Display results
+    table = Table(title=f"Statement Check: {matched_local.name} ({month})")
+    table.add_column("Item", style="bold")
+    table.add_column("Value", justify="right")
+
+    table.add_row("Starting Balance", f"${starting_balance:,.2f}")
+    table.add_row(f"Total Debits ({len(debits)} transactions)", f"${total_debits:,.2f}")
+    table.add_row(f"Total Credits ({len(credits)} transactions)", f"${total_credits:,.2f}")
+    table.add_row("", "")
+    table.add_row("Computed Ending Balance", f"${computed_ending:,.2f}")
+    table.add_row("Actual Ending Balance", f"${ending_balance:,.2f}")
+
+    if abs(discrepancy) < 0.005:
+        table.add_row("Discrepancy", f"[green]${discrepancy:,.2f}[/green]")
+    else:
+        table.add_row("Discrepancy", f"[red]${discrepancy:,.2f}[/red]")
+
+    console.print(table)
+
+    if abs(discrepancy) >= 0.005:
+        console.print(
+            "\n[yellow]Warning:[/yellow] Discrepancy detected. "
+            "This may indicate a transaction was parsed with the wrong sign or amount."
+        )
+        raise typer.Exit(1)
+
+
 if __name__ == "__main__":
     app()
