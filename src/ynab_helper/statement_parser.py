@@ -44,8 +44,9 @@ Extract:
 7. All transactions with date, description, and amount
 
 For transaction amounts:
-- Use NEGATIVE numbers for debits, withdrawals, purchases, fees, payments made
+- Use NEGATIVE numbers for debits, withdrawals, purchases, fees, charges
 - Use POSITIVE numbers for credits, deposits, refunds, payments received
+- On credit card statements: purchases/charges are NEGATIVE, payments/autopay to the card are POSITIVE
 
 Return your response as a JSON object with this exact structure:
 {

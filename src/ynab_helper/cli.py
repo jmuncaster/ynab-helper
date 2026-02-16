@@ -1731,14 +1731,10 @@ def _match_transactions(
     ynab_txns: list[Transaction],
     amount_tolerance: float = 0.01,
     date_tolerance: int = 5,
-    credit_card: bool = False,
 ) -> tuple[list[tuple[dict, Transaction]], list[dict], list[Transaction]]:
     """Match statement transactions against YNAB transactions using greedy scored matching.
 
-    For credit card accounts, statements use inconsistent sign conventions: purchases are
-    negative, payments are positive credits, and refunds may be negative. YNAB uses a
-    consistent convention (negative=outflow, positive=inflow). When credit_card=True,
-    amounts are compared by absolute value since the signs cannot be reliably reconciled.
+    Amounts are compared with sign — $20.65 and $-20.65 will NOT match.
 
     Returns (matched_pairs, unmatched_stmt, unmatched_ynab).
     """
@@ -1756,13 +1752,7 @@ def _match_transactions(
             stmt_date = None
 
         for yi, ynab in enumerate(ynab_txns):
-            # Amount check: for credit cards, compare absolute values since statement
-            # sign conventions are inconsistent (payments positive, refunds negative,
-            # purchases negative). For other accounts, require exact sign match.
-            if credit_card:
-                amount_diff = abs(abs(stmt_amount) - abs(ynab.amount_dollars))
-            else:
-                amount_diff = abs(stmt_amount - ynab.amount_dollars)
+            amount_diff = abs(stmt_amount - ynab.amount_dollars)
             if amount_diff > amount_tolerance:
                 continue
 
@@ -1929,19 +1919,12 @@ def statements_compare(
             budget_id = resolve_budget_id(client, budget_name)
             ynab_account_id = matched_local.id
 
-            # Check if this is a credit card account (affects amount sign convention)
-            ynab_account = client.get_account(budget_id, ynab_account_id)
-            is_credit_card = ynab_account is not None and ynab_account.type == "creditCard"
-
             ynab_txns = client.get_transactions(budget_id, ynab_account_id, since_date=str(period_start))
             # Filter to statement period end
             ynab_txns = [t for t in ynab_txns if t.date <= str(period_end)]
     except YNABError as e:
         err_console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
-
-    if is_credit_card:
-        console.print("[dim]Credit card account: matching by absolute value[/dim]")
 
     console.print(f"[dim]Found {len(ynab_txns)} YNAB transaction(s) for period[/dim]\n")
 
@@ -1951,7 +1934,6 @@ def statements_compare(
         ynab_txns,
         amount_tolerance=amount_tolerance,
         date_tolerance=date_tolerance,
-        credit_card=is_credit_card,
     )
 
     # Summary
@@ -2041,13 +2023,7 @@ def statements_compare(
             for txn in unmatched_stmt:
                 txn_date = txn.get("date", str(date.today()))
                 txn_amount = txn.get("amount", 0.0)
-                # Credit card statements use opposite sign convention from YNAB:
-                # statement has charges positive, payments negative;
-                # YNAB has charges negative (outflow), payments positive (inflow).
-                if is_credit_card:
-                    milliunits = -int(round(txn_amount * 1000))
-                else:
-                    milliunits = int(round(txn_amount * 1000))
+                milliunits = int(round(txn_amount * 1000))
                 description = txn.get("description", "")[:100]
 
                 # Increment occurrence for this (amount, date) pair
